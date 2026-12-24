@@ -1,0 +1,114 @@
+package com.chessblitz
+
+import com.fasterxml.jackson.annotation.JsonIgnore
+
+data class ChessGame(
+    val id: String,
+    val url: String,
+    val pgn: String,
+    val endTime: Long,
+    val white: String,
+    val black: String,
+    val whiteResult: String,
+    val blackResult: String,
+    val timeClass: String,
+)
+
+data class Puzzle(
+    val id: String,
+    val gameId: String,
+    val fen: String,
+    val solutionUci: String,
+    val kind: PuzzleKind,
+    val ply: Int,
+    val playedAt: Long,
+    val result: String,
+    val opponent: String,
+    val gameUrl: String,
+    val explanation: String,
+    val solutionLine: List<String> = listOf(solutionUci),
+    val mateIn: Int? = null,
+) {
+    @get:JsonIgnore
+    val forcedMateIn: Int?
+        get() = if (kind == PuzzleKind.MISSED_MATE) mateIn ?: (solutionLine.size + 1) / 2 else null
+
+    @get:JsonIgnore
+    val goalLabel: String
+        get() = forcedMateIn?.let { "Mate in $it" } ?: kind.label
+
+    @get:JsonIgnore
+    val sideToPlay: String
+        get() = when (fen.split(' ').getOrNull(1)) {
+            "w" -> "White"
+            "b" -> "Black"
+            else -> error("Puzzle FEN is missing a valid side-to-move field.")
+        }
+}
+
+enum class PuzzleKind(val label: String) {
+    MISSED_MATE("Missed forced mate"),
+    AVOID_MATE("Avoid the mating blunder"),
+    AVOID_STALEMATE("Avoid stalemate"),
+}
+
+data class PersistentState(
+    val chessComUsername: String? = null,
+    val puzzleSecondsPerMove: Int = 5,
+    val soundEnabled: Boolean = true,
+    val games: List<ChessGame> = emptyList(),
+    val puzzles: List<Puzzle> = emptyList(),
+    val analyzedGameIds: Set<String> = emptySet(),
+    val lastImportAt: Long? = null,
+    val puzzleRulesVersion: Int = 3,
+)
+
+data class EngineResult(
+    val bestMove: String,
+    val mateIn: Int? = null,
+    val centipawns: Int? = null,
+    val principalVariation: List<String> = emptyList(),
+)
+
+data class GamePosition(
+    val ply: Int,
+    val fen: String,
+    val sideToMove: String,
+    val moveUci: String,
+)
+
+data class PositionAnalysisRecord(
+    val gameId: String,
+    val ply: Int,
+    val fen: String,
+    val playedMove: String,
+    val moveSignalWeight: Double,
+    val candidateSelectionWeight: Double,
+    val shallowBestMove: String,
+    val shallowPrincipalVariation: List<String>,
+    val evaluationBeforeCp: Int?,
+    val evaluationBeforeMate: Int?,
+    val evaluationAfterCp: Int?,
+    val evaluationAfterMate: Int?,
+    val evaluationSwingCp: Int,
+    val verifiedDepth: Int? = null,
+    val confirmedBestMove: String? = null,
+    val confirmedPrincipalVariation: List<String> = emptyList(),
+    val confirmedCp: Int? = null,
+    val confirmedMate: Int? = null,
+    val insightKind: PuzzleKind? = null,
+)
+
+data class GameAnalysisResult(
+    val game: ChessGame,
+    val username: String,
+    val positions: List<PositionAnalysisRecord>,
+    val puzzles: List<Puzzle>,
+)
+
+data class CloudSnapshot(
+    val username: String,
+    val updatedAt: Long,
+    val gameCount: Int,
+    val puzzles: List<Puzzle>,
+)

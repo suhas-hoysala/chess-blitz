@@ -1,0 +1,57 @@
+package com.chessblitz
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+
+data class AppConfig(
+    val stockfishPath: String? = null,
+    val dataDirectory: Path = Paths.get(System.getProperty("user.home"), ".chessblitz"),
+    val firebaseDatabaseUrl: String? = null,
+    val firebaseAuthToken: String? = null,
+    val archivesToImport: Int = 12,
+    val samplingSeed: Long = 20261129L,
+    val puzzleTargetCount: Int = 20,
+) {
+    companion object {
+        fun load(
+            envFile: Path = Paths.get(".env"),
+            environment: Map<String, String> = System.getenv(),
+        ): AppConfig {
+            val fileValues = if (Files.isRegularFile(envFile)) {
+                Files.readAllLines(envFile)
+                    .mapNotNull(::parseEnvLine)
+                    .toMap()
+            } else {
+                emptyMap()
+            }
+            val values = fileValues + environment
+            fun value(name: String): String? = values[name]?.trim()?.takeIf(String::isNotEmpty)
+
+            val archives = value("ARCHIVES_TO_IMPORT")?.toIntOrNull()?.coerceIn(1, 12) ?: 12
+            val seed = value("GAME_SAMPLE_SEED")?.toLongOrNull() ?: 20261129L
+            val puzzleTarget = value("PUZZLE_TARGET_COUNT")?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+            return AppConfig(
+                stockfishPath = value("STOCKFISH_PATH"),
+                dataDirectory = value("APP_DATA_DIR")?.let(Paths::get)
+                    ?: Paths.get(System.getProperty("user.home"), ".chessblitz"),
+                firebaseDatabaseUrl = value("FIREBASE_DATABASE_URL")?.trimEnd('/'),
+                firebaseAuthToken = value("FIREBASE_AUTH_TOKEN"),
+                archivesToImport = archives,
+                samplingSeed = seed,
+                puzzleTargetCount = puzzleTarget,
+            )
+        }
+
+        private fun parseEnvLine(line: String): Pair<String, String>? {
+            val clean = line.trim()
+            if (clean.isEmpty() || clean.startsWith("#")) return null
+            val split = clean.indexOf('=')
+            if (split <= 0) return null
+            val key = clean.substring(0, split).trim()
+            val rawValue = clean.substring(split + 1).trim()
+            val value = rawValue.removeSurrounding("\"").removeSurrounding("'")
+            return key to value
+        }
+    }
+}

@@ -1,0 +1,28 @@
+plugins {
+    kotlin("jvm") version "2.0.21"
+    application
+}
+
+group = "com.chessblitz"
+version = "0.1.0"
+
+kotlin {
+    jvmToolchain(17)
+}
+
+dependencies {
+    implementation(project(":chess-domain"))
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.17.2")
+    implementation("com.h2database:h2:2.3.232")
+
+    testImplementation(kotlin("test"))
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+}
+
+application {
+    mainClass.set("com.chessblitz.MainKt")
+}
+
+tasks.test {
+    useJUnitPlatform()
+}

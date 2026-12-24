@@ -1,0 +1,438 @@
+package com.chessblitz
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.sql.Connection
+import java.sql.DriverManager
+
+data class StoredGameInsight(
+    val gameId: String,
+    val gameUrl: String,
+    val playedAt: Long,
+    val opponent: String,
+    val kind: String,
+    val ply: Int,
+    val playedMove: String,
+    val bestMove: String,
+    val evaluationSwingCp: Int,
+    val verifiedDepth: Int?,
+    val description: String,
+)
+
+class GameAnalysisRepository(dataDirectory: Path) {
+    private val databasePath = dataDirectory.resolve("game-analysis")
+    private val jdbcUrl: String
+
+    init {
+        Files.createDirectories(dataDirectory)
+        jdbcUrl = "jdbc:h2:file:${databasePath.toAbsolutePath().normalize()};DB_CLOSE_ON_EXIT=FALSE"
+        initialize()
+    }
+
+    @Synchronized
+    fun save(result: GameAnalysisResult) {
+        connection().use { connection ->
+            connection.autoCommit = false
+            try {
+                saveGame(connection, result.game, result.username)
+                deleteForGame(connection, "puzzle_insights", result.game.id)
+                deleteForGame(connection, "generated_puzzles", result.game.id)
+                connection.prepareStatement("DELETE FROM position_analysis WHERE game_id = ?").use { statement ->
+                    statement.setString(1, result.game.id)
+                    statement.executeUpdate()
+                }
+                result.positions.forEach { savePosition(connection, it) }
+                result.puzzles.forEach { savePuzzle(connection, it) }
+                result.positions.forEach { record ->
+                    val kind = record.insightKind
+                    if (kind != null) {
+                        saveInsight(connection, result.game, record, kind.name, insightDescription(kind), puzzleId(result.game.id, record.ply, kind))
+                    } else if (record.evaluationSwingCp >= SIGNIFICANT_SWING_CP) {
+                        saveInsight(
+                            connection,
+                            result.game,
+                            record,
+                            "LARGE_EVALUATION_SWING",
+                            "Candidate move changed the shallow evaluation by ${record.evaluationSwingCp} centipawns; no qualifying puzzle was confirmed.",
+                            null,
+                        )
+                    }
+                }
+                connection.commit()
+            } catch (e: Exception) {
+                connection.rollback()
+                throw e
+            } finally {
+                connection.autoCommit = true
+            }
+        }
+    }
+
+    @Synchronized
+    fun loadInsights(limit: Int = 500): List<StoredGameInsight> =
+        connection().use { connection ->
+            connection.prepareStatement(
+                """
+                SELECT i.game_id, g.game_url, g.played_at,
+                       CASE WHEN LOWER(g.white) = LOWER(g.username) THEN g.black ELSE g.white END AS opponent,
+                       i.insight_kind, i.ply, i.played_move, COALESCE(i.best_move, '') AS best_move,
+                       i.evaluation_swing_cp, i.verified_depth, i.description
+                FROM puzzle_insights i
+                JOIN source_games g ON g.game_id = i.game_id
+                ORDER BY g.played_at DESC, i.ply
+                LIMIT ?
+                """.trimIndent(),
+            ).use { statement ->
+                statement.setInt(1, limit.coerceIn(1, 5000))
+                statement.executeQuery().use { rows ->
+                    buildList {
+                        while (rows.next()) {
+                            add(
+                                StoredGameInsight(
+                                    gameId = rows.getString("game_id"),
+                                    gameUrl = rows.getString("game_url"),
+                                    playedAt = rows.getLong("played_at"),
+                                    opponent = rows.getString("opponent"),
+                                    kind = rows.getString("insight_kind"),
+                                    ply = rows.getInt("ply"),
+                                    playedMove = rows.getString("played_move"),
+                                    bestMove = rows.getString("best_move"),
+                                    evaluationSwingCp = rows.getInt("evaluation_swing_cp"),
+                                    verifiedDepth = rows.getObject("verified_depth") as? Int,
+                                    description = rows.getString("description"),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+    @Synchronized
+    fun countPositions(gameId: String): Int =
+        connection().use { connection ->
+            connection.prepareStatement("SELECT COUNT(*) FROM position_analysis WHERE game_id = ?").use { statement ->
+                statement.setString(1, gameId)
+                statement.executeQuery().use { rows -> rows.next(); rows.getInt(1) }
+            }
+        }
+
+    @Synchronized
+    fun countPuzzles(gameId: String): Int =
+        connection().use { connection ->
+            connection.prepareStatement("SELECT COUNT(*) FROM generated_puzzles WHERE game_id = ?").use { statement ->
+                statement.setString(1, gameId)
+                statement.executeQuery().use { rows -> rows.next(); rows.getInt(1) }
+            }
+        }
+
+    @Synchronized
+    fun loadPuzzleSolutionLine(puzzleId: String): List<String>? =
+        connection().use { connection ->
+            connection.prepareStatement("SELECT solution_line FROM generated_puzzles WHERE puzzle_id = ?").use { statement ->
+                statement.setString(1, puzzleId)
+                statement.executeQuery().use { rows ->
+                    if (rows.next()) rows.getString("solution_line").split(Regex("\\s+")).filter(String::isNotBlank)
+                    else null
+                }
+            }
+        }
+
+    @Synchronized
+    fun loadPuzzleMateIn(puzzleId: String): Int? =
+        connection().use { connection ->
+            connection.prepareStatement("SELECT mate_in FROM generated_puzzles WHERE puzzle_id = ?").use { statement ->
+                statement.setString(1, puzzleId)
+                statement.executeQuery().use { rows ->
+                    if (rows.next()) rows.getObject("mate_in") as? Int else null
+                }
+            }
+        }
+
+    @Synchronized
+    fun loadGamePgn(gameId: String): String? =
+        connection().use { connection ->
+            connection.prepareStatement("SELECT pgn FROM source_games WHERE game_id = ?").use { statement ->
+                statement.setString(1, gameId)
+                statement.executeQuery().use { rows -> if (rows.next()) rows.getString("pgn") else null }
+            }
+        }
+
+    @Synchronized
+    fun containsGame(gameId: String): Boolean =
+        connection().use { connection ->
+            connection.prepareStatement("SELECT 1 FROM source_games WHERE game_id = ?").use { statement ->
+                statement.setString(1, gameId)
+                statement.executeQuery().use { rows -> rows.next() }
+            }
+        }
+
+    private fun initialize() {
+        connection().use { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS source_games (
+                        game_id VARCHAR(2048) PRIMARY KEY,
+                        game_url VARCHAR(2048) NOT NULL,
+                        played_at BIGINT NOT NULL,
+                        pgn CLOB NOT NULL,
+                        white VARCHAR(256) NOT NULL,
+                        black VARCHAR(256) NOT NULL,
+                        username VARCHAR(256) NOT NULL,
+                        white_result VARCHAR(128) NOT NULL,
+                        black_result VARCHAR(128) NOT NULL,
+                        time_class VARCHAR(64) NOT NULL,
+                        analyzed_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                statement.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS position_analysis (
+                        game_id VARCHAR(2048) NOT NULL,
+                        ply INT NOT NULL,
+                        fen CLOB NOT NULL,
+                        played_move VARCHAR(8) NOT NULL,
+                        move_signal_weight DOUBLE PRECISION NOT NULL,
+                        candidate_selection_weight DOUBLE PRECISION NOT NULL,
+                        shallow_best_move VARCHAR(8) NOT NULL,
+                        shallow_principal_variation CLOB NOT NULL,
+                        evaluation_before_cp INT,
+                        evaluation_before_mate INT,
+                        evaluation_after_cp INT,
+                        evaluation_after_mate INT,
+                        evaluation_swing_cp INT NOT NULL,
+                        verified_depth INT,
+                        confirmed_best_move VARCHAR(8),
+                        confirmed_principal_variation CLOB,
+                        confirmed_cp INT,
+                        confirmed_mate INT,
+                        insight_kind VARCHAR(64),
+                        PRIMARY KEY (game_id, ply),
+                        FOREIGN KEY (game_id) REFERENCES source_games(game_id) ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                statement.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS generated_puzzles (
+                        puzzle_id VARCHAR(2200) PRIMARY KEY,
+                        game_id VARCHAR(2048) NOT NULL,
+                        ply INT NOT NULL,
+                        fen CLOB NOT NULL,
+                        solution_uci VARCHAR(8) NOT NULL,
+                        solution_line CLOB DEFAULT '' NOT NULL,
+                        mate_in INT,
+                        puzzle_kind VARCHAR(64) NOT NULL,
+                        played_at BIGINT NOT NULL,
+                        result VARCHAR(128) NOT NULL,
+                        opponent VARCHAR(256) NOT NULL,
+                        game_url VARCHAR(2048) NOT NULL,
+                        explanation CLOB NOT NULL,
+                        FOREIGN KEY (game_id, ply) REFERENCES position_analysis(game_id, ply) ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                statement.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS puzzle_insights (
+                        insight_id VARCHAR(2200) PRIMARY KEY,
+                        game_id VARCHAR(2048) NOT NULL,
+                        ply INT NOT NULL,
+                        insight_kind VARCHAR(64) NOT NULL,
+                        description CLOB NOT NULL,
+                        played_move VARCHAR(8) NOT NULL,
+                        best_move VARCHAR(8),
+                        evaluation_swing_cp INT NOT NULL,
+                        verified_depth INT,
+                        puzzle_id VARCHAR(2200),
+                        created_at BIGINT NOT NULL,
+                        FOREIGN KEY (game_id, ply) REFERENCES position_analysis(game_id, ply) ON DELETE CASCADE,
+                        FOREIGN KEY (puzzle_id) REFERENCES generated_puzzles(puzzle_id) ON DELETE SET NULL
+                    )
+                    """.trimIndent(),
+                )
+                statement.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS app_metadata (
+                        metadata_key VARCHAR(128) PRIMARY KEY,
+                        metadata_value VARCHAR(256) NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                statement.execute("ALTER TABLE source_games ADD COLUMN IF NOT EXISTS pgn CLOB")
+                statement.execute("ALTER TABLE generated_puzzles ADD COLUMN IF NOT EXISTS solution_line CLOB DEFAULT '' NOT NULL")
+                statement.execute("ALTER TABLE generated_puzzles ADD COLUMN IF NOT EXISTS mate_in INT")
+                statement.execute("ALTER TABLE position_analysis ADD COLUMN IF NOT EXISTS candidate_selection_weight DOUBLE PRECISION DEFAULT 1.0 NOT NULL")
+                statement.execute("ALTER TABLE position_analysis ADD COLUMN IF NOT EXISTS shallow_principal_variation CLOB DEFAULT '' NOT NULL")
+                statement.execute("ALTER TABLE position_analysis ADD COLUMN IF NOT EXISTS confirmed_principal_variation CLOB")
+                statement.execute("CREATE INDEX IF NOT EXISTS idx_position_analysis_game ON position_analysis(game_id)")
+                statement.execute("CREATE INDEX IF NOT EXISTS idx_puzzle_insights_created ON puzzle_insights(created_at)")
+                val rulesVersion = connection.prepareStatement(
+                    "SELECT metadata_value FROM app_metadata WHERE metadata_key = ?",
+                ).use { query ->
+                    query.setString(1, "puzzle_rules_version")
+                    query.executeQuery().use { rows -> if (rows.next()) rows.getString(1) else null }
+                }
+                if (rulesVersion != PUZZLE_RULES_VERSION) {
+                    statement.executeUpdate("DELETE FROM puzzle_insights")
+                    statement.executeUpdate("DELETE FROM generated_puzzles")
+                    connection.prepareStatement(
+                        "MERGE INTO app_metadata (metadata_key, metadata_value) KEY(metadata_key) VALUES (?, ?)",
+                    ).use { merge ->
+                        merge.setString(1, "puzzle_rules_version")
+                        merge.setString(2, PUZZLE_RULES_VERSION)
+                        merge.executeUpdate()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveGame(connection: Connection, game: ChessGame, username: String) {
+        connection.prepareStatement(
+            """
+            MERGE INTO source_games
+            (game_id, game_url, played_at, pgn, white, black, username, white_result, black_result, time_class, analyzed_at)
+            KEY(game_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, game.id)
+            statement.setString(2, game.url)
+            statement.setLong(3, game.endTime)
+            statement.setString(4, game.pgn)
+            statement.setString(5, game.white)
+            statement.setString(6, game.black)
+            statement.setString(7, username)
+            statement.setString(8, game.whiteResult)
+            statement.setString(9, game.blackResult)
+            statement.setString(10, game.timeClass)
+            statement.setLong(11, System.currentTimeMillis())
+            statement.executeUpdate()
+        }
+    }
+
+    private fun savePosition(connection: Connection, record: PositionAnalysisRecord) {
+        connection.prepareStatement(
+            """
+            MERGE INTO position_analysis
+            (game_id, ply, fen, played_move, move_signal_weight, candidate_selection_weight, shallow_best_move,
+             shallow_principal_variation,
+             evaluation_before_cp, evaluation_before_mate, evaluation_after_cp, evaluation_after_mate,
+             evaluation_swing_cp, verified_depth, confirmed_best_move, confirmed_principal_variation,
+             confirmed_cp, confirmed_mate, insight_kind)
+            KEY(game_id, ply) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, record.gameId)
+            statement.setInt(2, record.ply)
+            statement.setString(3, record.fen)
+            statement.setString(4, record.playedMove)
+            statement.setDouble(5, record.moveSignalWeight)
+            statement.setDouble(6, record.candidateSelectionWeight)
+            statement.setString(7, record.shallowBestMove)
+            statement.setString(8, record.shallowPrincipalVariation.joinToString(" "))
+            statement.setNullableInt(9, record.evaluationBeforeCp)
+            statement.setNullableInt(10, record.evaluationBeforeMate)
+            statement.setNullableInt(11, record.evaluationAfterCp)
+            statement.setNullableInt(12, record.evaluationAfterMate)
+            statement.setInt(13, record.evaluationSwingCp)
+            statement.setNullableInt(14, record.verifiedDepth)
+            statement.setNullableString(15, record.confirmedBestMove)
+            statement.setNullableString(16, record.confirmedPrincipalVariation.joinToString(" ").ifBlank { null })
+            statement.setNullableInt(17, record.confirmedCp)
+            statement.setNullableInt(18, record.confirmedMate)
+            statement.setNullableString(19, record.insightKind?.name)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun savePuzzle(connection: Connection, puzzle: Puzzle) {
+        connection.prepareStatement(
+            """
+            INSERT INTO generated_puzzles
+            (puzzle_id, game_id, ply, fen, solution_uci, solution_line, mate_in, puzzle_kind, played_at, result, opponent, game_url, explanation)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, puzzle.id)
+            statement.setString(2, puzzle.gameId)
+            statement.setInt(3, puzzle.ply)
+            statement.setString(4, puzzle.fen)
+            statement.setString(5, puzzle.solutionUci)
+            statement.setString(6, puzzle.solutionLine.joinToString(" "))
+            statement.setNullableInt(7, puzzle.mateIn)
+            statement.setString(8, puzzle.kind.name)
+            statement.setLong(9, puzzle.playedAt)
+            statement.setString(10, puzzle.result)
+            statement.setString(11, puzzle.opponent)
+            statement.setString(12, puzzle.gameUrl)
+            statement.setString(13, puzzle.explanation)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun saveInsight(
+        connection: Connection,
+        game: ChessGame,
+        record: PositionAnalysisRecord,
+        kind: String,
+        description: String,
+        puzzleId: String?,
+    ) {
+        val insightId = "${game.id}|${record.ply}|$kind"
+        connection.prepareStatement(
+            """
+            INSERT INTO puzzle_insights
+            (insight_id, game_id, ply, insight_kind, description, played_move, best_move,
+             evaluation_swing_cp, verified_depth, puzzle_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, insightId)
+            statement.setString(2, game.id)
+            statement.setInt(3, record.ply)
+            statement.setString(4, kind)
+            statement.setString(5, description)
+            statement.setString(6, record.playedMove)
+            statement.setNullableString(7, record.confirmedBestMove ?: record.shallowBestMove)
+            statement.setInt(8, record.evaluationSwingCp)
+            statement.setNullableInt(9, record.verifiedDepth)
+            statement.setNullableString(10, puzzleId)
+            statement.setLong(11, System.currentTimeMillis())
+            statement.executeUpdate()
+        }
+    }
+
+    private fun insightDescription(kind: PuzzleKind): String = when (kind) {
+        PuzzleKind.MISSED_MATE -> "Stockfish confirmed a forced mate that was not played."
+        PuzzleKind.AVOID_MATE -> "The played move allowed an immediate checkmate reply."
+        PuzzleKind.AVOID_STALEMATE -> "The played move caused stalemate."
+    }
+
+    private fun puzzleId(gameId: String, ply: Int, kind: PuzzleKind): String = "$gameId|$ply|${kind.name}"
+
+    private fun deleteForGame(connection: Connection, table: String, gameId: String) {
+        require(table in setOf("puzzle_insights", "generated_puzzles"))
+        connection.prepareStatement("DELETE FROM $table WHERE game_id = ?").use { statement ->
+            statement.setString(1, gameId)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun connection(): Connection = DriverManager.getConnection(jdbcUrl, "sa", "")
+
+    private fun java.sql.PreparedStatement.setNullableInt(index: Int, value: Int?) {
+        if (value == null) setNull(index, java.sql.Types.INTEGER) else setInt(index, value)
+    }
+
+    private fun java.sql.PreparedStatement.setNullableString(index: Int, value: String?) {
+        if (value == null) setNull(index, java.sql.Types.VARCHAR) else setString(index, value)
+    }
+
+    private companion object {
+        const val PUZZLE_RULES_VERSION = "3"
+        const val SIGNIFICANT_SWING_CP = 150
+    }
+}
