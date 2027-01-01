@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.gradle/
+build/
+**/build/
+*.mv.db
+*.trace.db
+backend/node_modules/
+backend/.vercel/

@@ -12,6 +12,9 @@ data class AppConfig(
     val archivesToImport: Int = 12,
     val samplingSeed: Long = 20261129L,
     val puzzleTargetCount: Int = 20,
+    val postgres: PostgresConfig? = null,
+    val defaultSources: List<String> = PuzzleSources.defaults,
+    val puzzleApiUrl: String? = null,
 ) {
     companion object {
         fun load(
@@ -40,6 +43,9 @@ data class AppConfig(
                 archivesToImport = archives,
                 samplingSeed = seed,
                 puzzleTargetCount = puzzleTarget,
+                postgres = PostgresConfig.from(values),
+                defaultSources = value("PUZZLE_SOURCE_USERNAMES")?.let(PuzzleSources::parse)?.takeIf { it.isNotEmpty() } ?: PuzzleSources.defaults,
+                puzzleApiUrl = value("PUZZLE_API_URL"),
             )
         }
 

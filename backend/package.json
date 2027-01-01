@@ -1,0 +1,12 @@
+{
+  "name": "chessblitz-catalog",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vercel dev",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "postgres": "^3.4.3"
+  }
+}

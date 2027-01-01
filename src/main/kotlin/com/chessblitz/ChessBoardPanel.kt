@@ -24,13 +24,13 @@ class ChessBoardPanel : JPanel() {
     private var blackAtBottom = false
     private var inputEnabled = false
     private var moveListener: ((String) -> Unit)? = null
-    private val lightSquare = Color(0xEE, 0xEF, 0xD2)
-    private val darkSquare = Color(0x78, 0x9B, 0x5C)
+    private val lightSquare = Color(0xF2, 0xE9, 0xD7)
+    private val darkSquare = Color(0x82, 0xA5, 0x92)
 
     init {
         preferredSize = Dimension(480, 480)
         minimumSize = Dimension(320, 320)
-        background = Color(0x20, 0x23, 0x28)
+        background = Color(0x17, 0x22, 0x21)
         addMouseListener(object : MouseAdapter() {
             override fun mousePressed(event: MouseEvent) = onSquareClick(event.x, event.y)
         })
@@ -50,7 +50,7 @@ class ChessBoardPanel : JPanel() {
 
     fun setInputEnabled(enabled: Boolean) {
         inputEnabled = enabled
-        if (!enabled) selected = null
+        if (!enabled) { selected = null; legalDestinations = emptySet() }
         repaint()
     }
 
@@ -91,7 +91,7 @@ class ChessBoardPanel : JPanel() {
         val cell = minOf(width, height) / 8
         val left = (width - cell * 8) / 2
         val top = (height - cell * 8) / 2
-        val pieceFont = Font("Dialog", Font.PLAIN, (cell * 0.72).toInt())
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
 
         for (row in 0..7) {
             for (column in 0..7) {
@@ -113,7 +113,6 @@ class ChessBoardPanel : JPanel() {
                     g.fillRect(x, y, cell, cell)
                 }
                 val piece = board.pieceAt(square)
-                g.font = pieceFont
                 if (square in legalDestinations) {
                     g.color = Color(0x19, 0x2A, 0x20, 105)
                     if (piece == '\u0000') {
@@ -125,11 +124,10 @@ class ChessBoardPanel : JPanel() {
                     }
                 }
                 if (piece != '\u0000') {
-                    val glyph = GLYPHS[piece]
-                    if (glyph != null) {
-                        g.color = if (piece.isUpperCase()) Color(0xFF, 0xFA, 0xE8) else Color(0x20, 0x23, 0x28)
-                        val metrics = g.fontMetrics
-                        g.drawString(glyph, x + (cell - metrics.stringWidth(glyph)) / 2, y + (cell - metrics.height) / 2 + metrics.ascent)
+                    PieceArt.image(piece)?.let { art ->
+                        val padding = maxOf(1, (cell * 0.035).toInt())
+                        val size = cell - 2 * padding
+                        g.drawImage(art, x + padding, y + padding, size, size, null)
                     }
                 }
                 if (row == 7 || column == 0) {
@@ -138,8 +136,8 @@ class ChessBoardPanel : JPanel() {
                         row == 7 -> square[0].toString()
                         else -> square[1].toString()
                     }
-                    g.font = Font("Dialog", Font.BOLD, maxOf(9, (cell * 0.12).toInt()))
-                    g.color = if ((row + column) % 2 == 0) Color(0x59, 0x70, 0x48) else Color(0xE9, 0xEF, 0xD8)
+                    g.font = Font("Dialog", Font.BOLD, maxOf(10, (cell * 0.15).toInt()))
+                    g.color = if ((row + column) % 2 == 0) Color(0x38, 0x55, 0x48) else Color(0x20, 0x32, 0x2B)
                     val metrics = g.fontMetrics
                     if (row == 7 && column == 0) {
                         g.drawString(coordinate.first().toString(), x + 3, y + cell - 3)
@@ -161,6 +159,7 @@ class ChessBoardPanel : JPanel() {
         if (cell <= 0) return
         val left = (width - cell * 8) / 2
         val top = (height - cell * 8) / 2
+        if (x < left || y < top || x >= left + cell * 8 || y >= top + cell * 8) return
         val column = (x - left) / cell
         val row = (y - top) / cell
         if (column !in 0..7 || row !in 0..7) return
@@ -206,10 +205,4 @@ class ChessBoardPanel : JPanel() {
     private fun belongsToSideToMove(piece: Char): Boolean =
         piece != '\u0000' && (piece.isUpperCase() == (board.sideToMove() == "WHITE"))
 
-    private companion object {
-        val GLYPHS = mapOf(
-            'K' to "♔", 'Q' to "♕", 'R' to "♖", 'B' to "♗", 'N' to "♘", 'P' to "♙",
-            'k' to "♚", 'q' to "♛", 'r' to "♜", 'b' to "♝", 'n' to "♞", 'p' to "♟",
-        )
-    }
 }

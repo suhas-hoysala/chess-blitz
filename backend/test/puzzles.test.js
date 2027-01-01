@@ -1,0 +1,56 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import postgres from 'postgres';
+import handler from '../api/puzzles.js';
+
+async function request(method, query = {}) {
+  const result = {};
+  const response = {
+    setHeader() {},
+    status(code) { result.status = code; return this; },
+    json(body) { result.body = body; return this; }
+  };
+  await handler({ method, query }, response);
+  return result;
+}
+
+test('read-only and validates usernames without contacting the database', async () => {
+  assert.equal((await request('POST')).status, 405);
+  assert.equal((await request('GET', { usernames: 'invalid.name' })).status, 400);
+});
+
+test('catalog returns preferred game and compatible JSON', {
+  skip: !process.env.CHESSBLITZ_TEST_POSTGRES_URL
+}, async () => {
+  const url = process.env.CHESSBLITZ_TEST_POSTGRES_URL;
+  assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname));
+  process.env.POSTGRES_URL = url;
+  process.env.APP_ENV = 'development';
+  const sql = postgres(url, { ssl: false, max: 1 });
+  const id = randomUUID();
+  const user = 'test_' + id.slice(0, 8);
+  const fen = 'r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4';
+  try {
+    await sql`INSERT INTO chessblitz.source_games
+      (game_id,game_url,played_at,pgn,white,black,username,white_result,black_result,time_class,analyzed_at)
+      VALUES (${id},'https://www.chess.com/game/test',1700000000,'',${user},'opponent',${user},'win','checkmated','blitz',1)`;
+    await sql`INSERT INTO chessblitz.position_analysis
+      (game_id,ply,fen,played_move,move_signal_weight,candidate_selection_weight,shallow_best_move,shallow_principal_variation,evaluation_swing_cp)
+      VALUES (${id},6,${fen},'h5f7',1,1,'h5f7','h5f7',0)`;
+    await sql`INSERT INTO chessblitz.generated_puzzles
+      (puzzle_id,game_id,ply,fen,solution_uci,solution_line,mate_in,puzzle_kind,played_at,result,opponent,game_url,explanation)
+      VALUES (${id + '|6|FOUND_MATE'},${id},6,${fen},'h5f7','h5f7',1,'FOUND_MATE',1700000000,'Won','opponent',
+        'https://www.chess.com/game/test','Verified mate in one')`;
+    const response = await request('GET', { usernames: user, limit: '1' });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.puzzles[0].whitePlayer, user);
+    assert.equal(response.body.puzzles[0].kind, 'FOUND_MATE');
+    assert.deepEqual(response.body.puzzles[0].solutionLine, ['h5f7']);
+    assert.equal(response.body.puzzles[0].playedAt, 1700000000);
+    assert.equal((await request('GET', { limit: '1' })).status, 200);
+  } finally {
+    await sql`DELETE FROM chessblitz.source_games WHERE game_id = ${id}`;
+    await sql.end();
+  }
+});

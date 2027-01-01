@@ -90,7 +90,7 @@ public final class PuzzleRoundController {
         if (!correct) return snapshot(true, false);
         if (!board.play(uci)) return snapshot(false, null);
         moveIndex++;
-        if (!puzzle.kind().equals("MISSED_MATE")) {
+        if (!puzzle.kind().equals("MISSED_MATE") && !puzzle.kind().equals("FOUND_MATE")) {
             status = Status.SOLVED;
         } else {
             String solvingSide = playerSide != null ? playerSide : board.sideToMove();

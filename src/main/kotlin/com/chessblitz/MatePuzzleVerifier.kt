@@ -7,7 +7,7 @@ object MatePuzzleVerifier {
 
 fun Puzzle.isVerifiedMatePuzzle(): Boolean {
     val verifiedMateIn = mateIn ?: return false
-    if (kind != PuzzleKind.MISSED_MATE || verifiedMateIn !in 1..2) return false
+    if (kind !in setOf(PuzzleKind.MISSED_MATE, PuzzleKind.FOUND_MATE) || verifiedMateIn !in 1..2) return false
     return MatePuzzleVerifier.verifies(fen, solutionLine, verifiedMateIn) &&
         solutionLine.firstOrNull()?.let { it.equals(solutionUci, ignoreCase = true) } == true
 }
