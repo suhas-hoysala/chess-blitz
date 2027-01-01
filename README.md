@@ -24,6 +24,8 @@ Copy `.env.example` to `.env`. Environment variables override file settings. Nev
 
 Leave `POSTGRES_URL`, `POSTGRES_URL_NON_POOLING` and `PUZZLE_API_URL` empty. The embedded analysis catalog is at `~/.chessblitz/game-analysis.mv.db`; the local JSON file holds preferences, imported games, and a verified puzzle cache. Set `APP_DATA_DIR` to change the directory. No database server is needed.
 
+Existing local saves with legacy game rating fields (including `whiterating` and `blackrating`) load automatically. If other unsupported legacy fields are encountered, an original copy is saved as `chessblitz-legacy-*.json` in the data directory before the current schema is written. There is no need to delete your saved data.
+
 ### 2. Local Docker PostgreSQL
 
 ```sh

@@ -1,5 +1,6 @@
 package com.chessblitz
 
+import com.fasterxml.jackson.annotation.JsonAlias
 import com.fasterxml.jackson.annotation.JsonIgnore
 
 data class ChessGame(
@@ -12,6 +13,10 @@ data class ChessGame(
     val whiteResult: String,
     val blackResult: String,
     val timeClass: String,
+    @JsonAlias("whiterating", "white_rating")
+    val whiteRating: Int? = null,
+    @JsonAlias("blackrating", "black_rating")
+    val blackRating: Int? = null,
 )
 
 data class Puzzle(

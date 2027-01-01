@@ -1,7 +1,8 @@
 package com.chessblitz
 
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.readValue
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -10,13 +11,23 @@ import java.nio.file.StandardCopyOption
 class LocalStore(private val dataDirectory: Path) {
     private val file: Path = dataDirectory.resolve("chessblitz.json")
     private val mapper = jacksonObjectMapper()
+    private val compatibleMapper = mapper.copy().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
 
     @Synchronized
     fun load(): PersistentState {
         if (!Files.exists(file)) return PersistentState()
         val json = Files.readString(file)
         val root = mapper.readTree(json)
-        val state: PersistentState = mapper.readValue(json)
+        val state: PersistentState = try {
+            mapper.treeToValue(root, PersistentState::class.java)
+        } catch (_: UnrecognizedPropertyException) {
+            // Legacy versions may have stored additional metadata. Keep a copy
+            // before migrating/saving with the current schema, so it is recoverable.
+            val compatibleState = compatibleMapper.treeToValue(root, PersistentState::class.java)
+            val backup = Files.createTempFile(dataDirectory, "chessblitz-legacy-", ".json")
+            Files.writeString(backup, json)
+            compatibleState
+        }
         val storedRulesVersion = root.path("puzzleRulesVersion").takeIf { it.isInt }?.asInt() ?: 0
         val migrated = if (storedRulesVersion != CURRENT_PUZZLE_RULES_VERSION) {
             state.copy(
