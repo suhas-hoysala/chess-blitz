@@ -3,6 +3,7 @@ package com.chessblitz
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertTrue
 
 class LocalStoreTest {
@@ -101,6 +102,76 @@ class LocalStoreTest {
         assertTrue(migrated.analyzedGameIds.isEmpty())
         assertEquals(3, migrated.puzzleRulesVersion)
         assertEquals(1, store.load().games.size)
+    }
+
+    @Test
+    fun `loads legacy lowercase game ratings and preserves them on save`() {
+        val directory = Files.createTempDirectory("chessblitz-store")
+        val store = LocalStore(directory)
+        val file = directory.resolve("chessblitz.json")
+        val legacy = """
+            {
+              "puzzleRulesVersion": 3,
+              "games": [{
+                "id": "legacy-game",
+                "url": "https://www.chess.com/game/legacy",
+                "pgn": "1. e4",
+                "endTime": 123,
+                "white": "alice",
+                "black": "bob",
+                "whiteResult": "win",
+                "blackResult": "checkmated",
+                "timeClass": "blitz",
+                "whiterating": 1625,
+                "blackrating": 1590
+              }]
+            }
+        """.trimIndent()
+        Files.writeString(file, legacy)
+
+        val loaded = store.load()
+        assertEquals(1625, loaded.games.single().whiteRating)
+        assertEquals(1590, loaded.games.single().blackRating)
+        assertEquals("1. e4", loaded.games.single().pgn)
+        store.save(loaded)
+        assertEquals(loaded, store.load())
+        assertTrue(Files.readString(file).contains("\"whiteRating\""))
+    }
+
+    @Test
+    fun `loads additional legacy metadata and backs up the original before saving`() {
+        val directory = Files.createTempDirectory("chessblitz-store")
+        val store = LocalStore(directory)
+        val file = directory.resolve("chessblitz.json")
+        store.save(PersistentState(games = listOf(game()), preferredUsernames = listOf("alice")))
+        val original = Files.readString(file).replace(
+            "\"timeClass\" : \"blitz\"",
+            "\"timeClass\" : \"blitz\", \"legacyOpening\" : \"Sicilian Defence\""
+        )
+        assertTrue(original.contains("legacyOpening"))
+        Files.writeString(file, original)
+
+        val loaded = store.load()
+        assertEquals(listOf(game()), loaded.games)
+        assertEquals(listOf("alice"), loaded.preferredUsernames)
+        val backups = Files.list(directory).use { files ->
+            files.filter { it.fileName.toString().startsWith("chessblitz-legacy-") }.toList()
+        }
+        assertEquals(1, backups.size)
+        assertEquals(original, Files.readString(backups.single()))
+        store.save(loaded)
+        assertEquals(loaded, store.load())
+        assertEquals(original, Files.readString(backups.single()))
+    }
+
+    @Test
+    fun `invalid local JSON still fails without overwriting the save`() {
+        val directory = Files.createTempDirectory("chessblitz-store")
+        val file = directory.resolve("chessblitz.json")
+        val invalid = "{\"games\": ["
+        Files.writeString(file, invalid)
+        assertFails { LocalStore(directory).load() }
+        assertEquals(invalid, Files.readString(file))
     }
 
     private fun game() = ChessGame(

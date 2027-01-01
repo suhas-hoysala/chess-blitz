@@ -60,6 +60,8 @@ class ChessComClient(
             whiteResult = node.path("white").path("result").asText(""),
             blackResult = node.path("black").path("result").asText(""),
             timeClass = node.path("time_class").asText("unknown"),
+            whiteRating = node.path("white").path("rating").takeIf { it.isIntegralNumber && it.canConvertToInt() }?.intValue(),
+            blackRating = node.path("black").path("rating").takeIf { it.isIntegralNumber && it.canConvertToInt() }?.intValue(),
         )
     }
 

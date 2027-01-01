@@ -31,8 +31,8 @@ class ChessComClientTest {
                                 "url" to "https://www.chess.com/game/$index",
                                 "pgn" to pgn,
                                 "end_time" to 1_700_000_000 + index,
-                                "white" to mapOf("username" to "alice", "result" to "win"),
-                                "black" to mapOf("username" to "bob", "result" to "checkmated"),
+                                "white" to mapOf("username" to "alice", "result" to "win", "rating" to 1680),
+                                "black" to mapOf("username" to "bob", "result" to "checkmated", "rating" to 1700),
                                 "time_class" to "blitz",
                             )
                         },
@@ -54,6 +54,8 @@ class ChessComClientTest {
             assertEquals(3, imported.size)
             assertEquals("https://www.chess.com/game/1", imported.first().id)
             assertEquals("alice", imported.first().white)
+            assertEquals(1680, imported.first().whiteRating)
+            assertEquals(1700, imported.first().blackRating)
             val positions = PgnPositions.positions(imported.first().pgn)
             assertEquals(1, positions.size)
             assertEquals("c6d5", positions.single().moveUci)
