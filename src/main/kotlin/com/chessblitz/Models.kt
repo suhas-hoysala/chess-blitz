@@ -28,10 +28,14 @@ data class Puzzle(
     val explanation: String,
     val solutionLine: List<String> = listOf(solutionUci),
     val mateIn: Int? = null,
+    val whitePlayer: String? = null,
+    val blackPlayer: String? = null,
+    val timeClass: String? = null,
+    val originalMove: String? = null,
 ) {
     @get:JsonIgnore
     val forcedMateIn: Int?
-        get() = if (kind == PuzzleKind.MISSED_MATE) mateIn ?: (solutionLine.size + 1) / 2 else null
+        get() = if (kind in setOf(PuzzleKind.MISSED_MATE, PuzzleKind.FOUND_MATE)) mateIn ?: (solutionLine.size + 1) / 2 else null
 
     @get:JsonIgnore
     val goalLabel: String
@@ -48,6 +52,7 @@ data class Puzzle(
 
 enum class PuzzleKind(val label: String) {
     MISSED_MATE("Missed forced mate"),
+    FOUND_MATE("Found forced mate"),
     AVOID_MATE("Avoid the mating blunder"),
     AVOID_STALEMATE("Avoid stalemate"),
 }
@@ -61,6 +66,8 @@ data class PersistentState(
     val analyzedGameIds: Set<String> = emptySet(),
     val lastImportAt: Long? = null,
     val puzzleRulesVersion: Int = 3,
+    val preferredUsernames: List<String> = emptyList(),
+    val sourceImportTimes: Map<String, Long> = emptyMap(),
 )
 
 data class EngineResult(

@@ -1,71 +1,79 @@
 # ChessBlitz
 
-ChessBlitz is a native Kotlin desktop app that turns tactics from your public Chess.com games into short, timed puzzles. It uses Swing for its desktop UI; it is not a browser application.
+ChessBlitz is a Kotlin/JVM desktop tactics trainer. It imports public Chess.com games and uses Stockfish and Chesslib to verify short forced-mate positions.
 
 ## Run
 
-- Install JDK 17+ and Gradle 8+.
-- Run `./gradlew run` from this folder (or `gradle run` if Gradle is already installed).
-- On first use, save your Chess.com username. Public archives are then imported and analyzed automatically in the background.
+Install JDK 17 and run:
 
-Chess.com username onboarding is a local profile convenience, not a Chess.com login. The app never asks for or stores a Chess.com password. Imported PGNs, analysis results, profile, and puzzles are stored in `~/.chessblitz/chessblitz.json` by default. Override the directory with `APP_DATA_DIR`.
-
-## Module boundaries
-
-The Gradle `:chess-domain` Java library owns board-rule operations, legal move application, PGN mainline replay, and complete mate-line verification. It wraps Chesslib behind a Java API and is imported by the Kotlin desktop application; Kotlin owns the UI, local/cloud storage integration, Chess.com/Stockfish orchestration, timed-round presentation, and platform-specific app lifecycle. This keeps the rule engine independent of Kotlin and provides a reusable JVM module boundary; the current Swing desktop application itself is not a Kotlin Multiplatform target.
-
-## Stockfish
-
-At app startup ChessBlitz checks `STOCKFISH_PATH` in `.env` (or the process environment) and then checks `PATH`. If none is set, it downloads the matching platform build from the official `official-stockfish/Stockfish` GitHub releases API, verifies the API-published SHA-256 digest, extracts it into `APP_DATA_DIR/engines/`, probes the UCI protocol, and writes the resolved absolute path back to `.env`. The first automatic download is roughly 80 MB and requires internet access. This setup runs in the background so the window remains responsive; progress and setup errors are shown in the status bar.
-
-To select an existing engine, set its executable in `.env`, for example:
-
-```dotenv
-STOCKFISH_PATH=/opt/homebrew/bin/stockfish
+```sh
+./gradlew run
 ```
 
-Supported automatic downloads currently cover macOS universal, Linux x86-64/arm64, and Windows x86-64/arm64. If the public API is unavailable, the platform is unsupported, or download/hash/UCI checks fail, imports and local storage still work and the app reports the setup failure; it never uses an unverified archive.
+No Chess.com account, password or profile setup is required. Public archive games are imported and analyzed in the background. **Home** shows catalog readiness and progress; **Play** opens timed rounds when ten verified puzzles are available. **Settings** has an optional comma-separated list of preferred Chess.com usernames, timer and sound settings. For new rounds, matching games come first; the general catalog fills remaining slots. Changing tags does not delete existing puzzles. Old saved usernames become an optional tag.
 
-After a username is saved, ChessBlitz samples public archives in the background at startup and every six hours. It streams each archive and uses reservoir sampling to keep at most 150 game records in memory during import. Chess.com requests are spaced at least one second apart. Stockfish analyzes one game at a time, with a 30-second breather between games and a five-minute retry delay after errors; it continues analyzing while a puzzle is in progress. Stockfish runs with one thread, a 32 MB hash, reduced OS priority where `nice` is available, and background worker threads at minimum priority. This keeps work incremental and avoids disabling the puzzle UI.
+A preferred player's game shows the two names before the attempt. Afterwards, it shows whether the player who had the tactic found or missed the forced mate, their original move, the date, game outcome, verified solution and original game link. If a tagged player was the defender, the context makes that explicit. Both found and missed mate in one/two positions must pass complete board-level verification; a found mate must also be verified against the real PGN continuation, not inferred from the result of the game.
 
-In addition to the main local JSON state, a separate H2 database at `APP_DATA_DIR/game-analysis.mv.db` stores source-game metadata and PGN, sampled positions, before/after evaluations and principal variations, selected candidate signals, verified Stockfish results, generated puzzles, and insights linked by game ID and ply. The **Analysis log** tab replaces the former game list and insights screens with a live, bounded log of passive import and Stockfish progress.
+The board uses high-resolution classic Cburnett pieces from Wikimedia Commons (CC BY-SA 3.0; [attribution](src/main/resources/pieces/ATTRIBUTION.md)) and cream/sage squares, with legal-move markers, coordinate labels and distinct hint/error colours. The wooden move sound is cropped from [Hitting wooden pole](https://commons.wikimedia.org/wiki/File:Hitting_wooden_pole.ogg) by Stephan (public domain).
 
-Each analyzed game is scanned through every one of the user's positions (up to 240 moves per side). A puzzle candidate is considered only when Stockfish reports mate in one or two and the user's played move differs from the engine's best move. The candidate must pass deeper Stockfish confirmation, contain exactly the expected number of legal plies, end in checkmate on the board, and prove that every legal defense still allows mate on the user's next move. Longer mates, defensive puzzles, incomplete lines, and unverified engine suggestions are not added to the puzzle pool. The confirmed line is cross-referenced to the exact source game, ply, PGN/FEN, evaluation, and principal variation. All user's move positions and their discovered evaluations are stored, including games with no qualifying short mate.
+## Storage and deployment
 
-With a saved Chess.com profile, startup shows a preparation/progress screen and opens the puzzle app only after at least ten distinct verified mate-in-one/two puzzles have been saved. First launch without a profile still opens the profile setup so the user can start import. While below ten, analysis runs continuously without the normal 30-second breather; if the current sample is exhausted, ChessBlitz imports another deterministic-but-different sample before retrying. The Analysis log shows import, candidate verification, and startup progress.
+Copy `.env.example` to `.env`. Environment variables override file settings. Never commit credentials.
 
-The app continues across deterministically shuffled, unanalyzed imported games until it has ten verified mate-in-one/two puzzles. If the current sample is exhausted first, it keeps importing alternate deterministic samples and resumes analysis until the startup minimum is met.
+### 1. Offline / H2 (default)
 
-Game import samples monthly archive URLs from evenly spaced chronological strata across the complete archive index, then seed-shuffles games from the selected months before applying the 150-game cap. `ARCHIVES_TO_IMPORT` controls the number of archive strata sampled, not the newest-month count. The default `GAME_SAMPLE_SEED` makes archive, game, and candidate selection repeatable for the same archive data and username; change the seed to explore a different sample.
+Leave `POSTGRES_URL`, `POSTGRES_URL_NON_POOLING` and `PUZZLE_API_URL` empty. The embedded analysis catalog is at `~/.chessblitz/game-analysis.mv.db`; the local JSON file holds preferences, imported games, and a verified puzzle cache. Set `APP_DATA_DIR` to change the directory. No database server is needed.
 
-Puzzles have a per-move timer (3, 5, 10, 15, 20, 30, or 60 seconds; default 5 seconds). Choose the duration in **Settings**; it is saved with the local profile and cannot be changed during an active puzzle. When the clock expires, it stops but the puzzle remains active. Click **Hint** to highlight the solution piece in yellow; click **Reveal move** to highlight the current move's origin and destination and show its notation. Each puzzle is explicitly **Mate in 1** or **Mate in 2**: enter the mating move for mate in one, or enter the first move, let the opponent's forced reply play, then enter mate for mate in two. The puzzle context stays hidden until checkmate. An incorrect legal move resets the board and flashes its source square red twice; the player can retry. **Give up** ends the current attempt, reveals its context, and makes **Next puzzle** available. Each puzzle labels the color to play and orients the board for that side.
+### 2. Local Docker PostgreSQL
 
-The interface uses a dark green-and-ivory chessboard, coordinate labels, legal-move dots, a photographic banner, and soft move/solve/hint cues. These are familiar chess-app conventions, not Chess.com branding or copied artwork. The banner photograph is [Vintage chess pieces](https://commons.wikimedia.org/wiki/File:Vintage_chess_pieces_(Unsplash).jpg) by Lou Levit (CC0). The brief wooden move sound is cropped from [Hitting wooden pole](https://commons.wikimedia.org/wiki/File:Hitting_wooden_pole.ogg) by Stephan (public domain); the success chime and hint tone are synthesized locally. Sound can be muted in **Settings**.
-
-Puzzle type currently generated:
-
-- **Missed mate in one or two** when Stockfish confirms a full forced mating line and the played move missed it.
-
-After completing the full line (or choosing **Give up**), the app reveals the source game's date, result, opponent, forced-mate line, and a link to the game. Existing puzzle catalogs are cleared once when these strict mate-in-one/two rules are introduced; imported games and analysis history are retained and eligible games are queued for re-analysis.
-
-## Optional Firebase sync
-
-Local storage is always authoritative and works without cloud credentials. To enable one-way Firebase Realtime Database REST sync, copy `.env.example` to `.env` and set:
-
-```dotenv
-FIREBASE_DATABASE_URL=https://YOUR-DATABASE.REGION.firebasedatabase.app
-FIREBASE_AUTH_TOKEN=YOUR_PRIVATE_TOKEN
+```sh
+docker compose up -d
 ```
 
-The example file contains no credentials. Configure Firebase authentication and database rules to restrict access to the intended user; do not make the database public. The app syncs a small user snapshot (username, update time, game count, and generated puzzles) asynchronously after imports/analysis. It does not upload raw PGNs, provide bidirectional conflict resolution, or require Firebase for local operation. A cloud error does not undo a successful local save.
+Set in `.env`:
 
-## Scope and limitations
+```dotenv
+POSTGRES_URL=postgres://chessblitz:chessblitz@127.0.0.1:5432/chessblitz
+APP_ENV=development
+```
 
-- This is not a real account/authentication system; the Chess.com username is not verified by login.
-- Chess.com imports use its public player/archive API and standard PGN mainlines. Variants and unusual PGN constructs may not produce puzzles.
-- Chesslib validates board moves. Stockfish supplies puzzle suggestions only when installed and configured.
-- The UI accepts the complete three-ply puzzle line, but it does not provide free-play chess or a multi-move game session. Analysis and imported game history remain on this device unless optional cloud sync is configured.
+Run the app. The database schema and tables are initialized automatically. The container is bound to loopback and uses a persistent named volume; these are development-only credentials. `docker compose down` retains the volume. If port 5432 is in use, change the host-side port in `compose.yaml` and update the URL.
+
+### 3. Hosted PostgreSQL — trusted importer / deployment
+
+The configuration uses the same URL contract as `suhas-hoysala.github.io/app/db/postgres.ts`: `POSTGRES_URL` (or `POSTGRES_URL_NON_POOLING` as fallback), with `POSTGRES_USER` and `POSTGRES_PASSWORD` as optional credential fallbacks. The connection URI contains the host and database; `POSTGRES_HOST` and `POSTGRES_DATABASE` are listed for compatibility with the website's environment template. Local runs cannot connect to a remote database accidentally. On a trusted importer or server, set:
+
+```dotenv
+APP_ENV=production
+POSTGRES_URL=postgres://USER:PASSWORD@HOST:5432/DATABASE?sslmode=verify-full
+```
+
+A provider-supplied `sslmode=require` URL is supported. Prefer `verify-full` when possible. Vercel production is also recognised via `VERCEL=1` and `NODE_ENV=production`. Pooled URLs are supported by the JDBC client for ordinary parameterized queries; use a direct URL if your provider's pool configuration prevents schema initialization.
+
+Tables live under the dedicated `chessblitz` schema (not the website’s blog/guestbook tables). The importer stores source game PGNs, positions, evaluations, confirmed lines, puzzles and insights in an atomic transaction and loads the existing catalog at startup. Both players' positions are scanned for new games. A cached round remains available if the server cannot be reached; the app never silently writes to an unintended replacement database. Switching from H2 to PostgreSQL re-analyzes locally imported games that do not yet exist in the selected database, rather than silently copying private state or credentials.
+
+Use a dedicated least-privilege DB role for a deployed importer, granted creation/use of the chessblitz schema; do not expose an admin or writer connection string to untrusted clients.
+
+### 4. Vercel backend / distributed app
+
+The `backend/` directory contains a separate read-only Node.js Vercel function at `/api/puzzles`, using the same `postgres` library and `POSTGRES_URL` setting as the website. Run the desktop importer in trusted production mode to populate the DB, then:
+
+1. Create a Vercel project for this repository with root directory `backend`.
+2. Add its `POSTGRES_URL` server-side (prefer a read-only role with USAGE on schema chessblitz and SELECT on source_games, position_analysis and generated_puzzles). Redeploy.
+3. Set `PUZZLE_API_URL=https://YOUR-DEPLOYMENT.vercel.app/api/puzzles` in the distributed desktop application's environment. Leave the Postgres URL blank there.
+
+The API returns a bounded, parameterized query of public puzzle metadata and prioritises the optional username tags. This client mode reads and caches the central catalog; it does not run the importer. To discover additional tagged users in the shared catalog, add them to the trusted importer's Settings or `PUZZLE_SOURCE_USERNAMES`. The function intentionally does not expose private writes, arbitrary SQL or database credentials. It is designed for public Chess.com game/puzzle data only. It can alternatively be adapted into the existing website Vercel backend without changing its existing database tables.
+
+The old single-profile Firebase upload is not used by this profile-free interface; PostgreSQL replaces it as the optional shared puzzle catalog.
+
+## Stockfish and import
+
+At startup the app checks `STOCKFISH_PATH` and PATH. If missing, it downloads the platform-matching official Stockfish release, verifies its API-published SHA-256, probes UCI and persists the executable path in `.env`. The first download needs internet access. Requests to Chess.com are throttled to at least one second apart; monthly archives are stratified and streamed into a reservoir sample (up to 150 games per source). `PUZZLE_SOURCE_USERNAMES` is a configurable list of general public accounts and `ARCHIVES_TO_IMPORT` controls the number of strata. Default sources are hikaru, gothamchess and chessbrah; preferred sources are imported first and do not require authentication. When fewer than ten verified puzzles exist, alternative archive samples are tried as needed. Stockfish runs on a low-priority thread with a small hash and one thread. Invalid usernames or unavailable archives are retried independently.
+
+The app accepts only verified mate-in-one/two positions. The default round contains at most `PUZZLE_TARGET_COUNT` puzzles. After the clock runs out you can continue attempting or choose Hint. Incorrect legal moves reset the board; Give up reveals context and advances on the next click.
 
 ## Tests
 
-Run `./gradlew test`. `./gradlew installDist` creates a self-contained app distribution under `build/install/chessblitz/` with platform launcher scripts and runtime dependencies.
+`./gradlew test` runs the domain, storage, board and puzzle tests. With a disposable local PostgreSQL instance running, set `CHESSBLITZ_TEST_POSTGRES_URL` to a loopback database URL to also run the PostgreSQL repository integration test. Run `cd backend && npm ci && npm test` for the API tests; the same disposable DB environment variable enables the API integration test after the importer creates the schema. `./gradlew installDist` creates a desktop distribution in `build/install/chessblitz/`.
+
+`:chess-domain` is the reusable Java library for legal moves, PGN replay, mate verification and timed-round rules; the Swing desktop UI and orchestration remain Kotlin/JVM.

@@ -9,6 +9,7 @@ class PuzzleAnalyzer(
     private val discoveryDepth: Int = 8,
     private val verificationDepth: Int = 14,
     private val onProgress: (String) -> Unit = {},
+    private val includeFoundMates: Boolean = false,
 ) {
     fun analyzeGame(game: ChessGame, username: String): List<Puzzle> =
         analyzeGameDetailed(game, username).puzzles
@@ -67,7 +68,7 @@ class PuzzleAnalyzer(
             )
 
             val expectedMateIn = before.mateIn?.takeIf {
-                it in 1..2 && !sameMove(before.bestMove, position.moveUci)
+                it in 1..2 && (includeFoundMates || !sameMove(before.bestMove, position.moveUci))
             }
             val possibleMissedMate = expectedMateIn != null
             if (possibleMissedMate) {
@@ -109,12 +110,21 @@ class PuzzleAnalyzer(
 
             val missedMateConfirmed = candidate.possibleMissedMate &&
                 confirmedBefore.mateIn == candidate.expectedMateIn &&
-                !sameMove(confirmedBefore.bestMove, position.moveUci) &&
+                !sameMove(confirmedBefore.bestMove, position.moveUci) && !playedBoard.isCheckmate() &&
                 confirmedAfterPlayed?.mateIn?.let { it < 0 } != true
-            val kind = PuzzleKind.MISSED_MATE.takeIf { missedMateConfirmed }
+            val actualLine = positions.dropWhile { it.ply < position.ply }
+                .take((candidate.expectedMateIn ?: 0) * 2 - 1).map(GamePosition::moveUci)
+            val foundMate = includeFoundMates &&
+                confirmedBefore.mateIn == candidate.expectedMateIn &&
+                MatePuzzleVerifier.verifies(position.fen, actualLine, candidate.expectedMateIn)
+            val kind = when {
+                foundMate -> PuzzleKind.FOUND_MATE
+                missedMateConfirmed -> PuzzleKind.MISSED_MATE
+                else -> null
+            }
 
-            val confirmedKind = kind?.takeIf { !sameMove(confirmedBefore.bestMove, position.moveUci) }
-            val solutionLine = if (confirmedKind == PuzzleKind.MISSED_MATE) {
+            val confirmedKind = kind?.takeIf { it == PuzzleKind.FOUND_MATE || !sameMove(confirmedBefore.bestMove, position.moveUci) }
+            val solutionLine = if (confirmedKind == PuzzleKind.FOUND_MATE) actualLine else if (confirmedKind == PuzzleKind.MISSED_MATE) {
                 buildMateLine(
                     position.fen,
                     confirmedBefore,
@@ -123,7 +133,7 @@ class PuzzleAnalyzer(
                 emptyList()
             }
             val storedPuzzleKind = confirmedKind?.takeIf {
-                it == PuzzleKind.MISSED_MATE &&
+                it in setOf(PuzzleKind.MISSED_MATE, PuzzleKind.FOUND_MATE) &&
                     confirmedBefore.mateIn == candidate.expectedMateIn &&
                     MatePuzzleVerifier.verifies(position.fen, solutionLine, candidate.expectedMateIn)
             }
@@ -155,10 +165,10 @@ class PuzzleAnalyzer(
 
             if (storedPuzzleKind != null) {
                 puzzles += Puzzle(
-                    id = "${game.id}|${position.ply}|${confirmedKind.name}",
+                    id = "${game.id}|${position.ply}|${storedPuzzleKind.name}",
                     gameId = game.id,
                     fen = position.fen,
-                    solutionUci = confirmedBefore.bestMove,
+                    solutionUci = solutionLine.first(),
                     kind = storedPuzzleKind,
                     ply = position.ply,
                     playedAt = game.endTime,
@@ -167,10 +177,14 @@ class PuzzleAnalyzer(
                     gameUrl = game.url,
                     solutionLine = solutionLine,
                     mateIn = candidate.expectedMateIn,
+                    whitePlayer = game.white,
+                    blackPlayer = game.black,
+                    timeClass = game.timeClass,
+                    originalMove = position.moveUci,
                     explanation = when (storedPuzzleKind) {
-                        PuzzleKind.MISSED_MATE ->
+                        PuzzleKind.FOUND_MATE, PuzzleKind.MISSED_MATE ->
                             "Stockfish confirmed a forced mate in ${candidate.expectedMateIn}. Find the complete mating line."
-                        else -> error("Only missed-mate puzzles can be saved.")
+                        else -> error("Only verified mate-in-one and mate-in-two puzzles can be saved.")
                     },
                 )
                 onProgress("Verified mate in ${candidate.expectedMateIn} at ply ${position.ply + 1}: ${solutionLine.joinToString(" ")}")

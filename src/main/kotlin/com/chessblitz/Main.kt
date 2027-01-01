@@ -33,7 +33,14 @@ import javax.swing.Timer
 
 fun main() {
     SwingUtilities.invokeLater {
-        val config = AppConfig.load()
+        val config = try {
+            AppConfig.load()
+        } catch (_: Exception) {
+            JOptionPane.showMessageDialog(null, "Check the database/source settings in .env. Remote databases require APP_ENV=production.",
+                "ChessBlitz configuration error", JOptionPane.ERROR_MESSAGE)
+            return@invokeLater
+        }
+        applyTheme()
         val store = LocalStore(config.dataDirectory)
         val state = try {
             store.load()
@@ -44,10 +51,38 @@ fun main() {
                 "ChessBlitz data error",
                 JOptionPane.ERROR_MESSAGE,
             )
-            PersistentState()
+            return@invokeLater
         }
         ChessBlitzWindow(config, store, state).show()
     }
+}
+
+private fun applyTheme() {
+    val ui = javax.swing.UIManager.getDefaults()
+    val bg = Color(0x13, 0x1E, 0x1D)
+    val panel = Color(0x20, 0x30, 0x2E)
+    val text = Color(0xF5, 0xF1, 0xE8)
+    val edge = Color(0x3B, 0x52, 0x4E)
+    val accent = Color(0x92, 0xC6, 0xAA)
+    val font = javax.swing.plaf.FontUIResource("Dialog", Font.PLAIN, 14)
+    ui.keys.toList().filter { ui[it] is javax.swing.plaf.FontUIResource }.forEach { ui[it] = font }
+    for (key in listOf("Panel.background", "TabbedPane.background", "ScrollPane.background", "Viewport.background")) ui[key] = bg
+    for (key in listOf("Label.foreground", "CheckBox.foreground", "ComboBox.foreground", "TextField.foreground", "OptionPane.messageForeground")) ui[key] = text
+    for (key in listOf("TextField.background", "ComboBox.background", "OptionPane.background", "CheckBox.background")) ui[key] = panel
+    ui["TextField.caretForeground"] = text
+    ui["TextField.selectionBackground"] = accent
+    ui["TextField.selectionForeground"] = bg
+    ui["TextField.border"] = BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(edge), BorderFactory.createEmptyBorder(10, 12, 10, 12))
+    ui["TabbedPane.selected"] = panel
+    ui["TabbedPane.contentBorderInsets"] = java.awt.Insets(0, 0, 0, 0)
+    ui["TabbedPane.tabInsets"] = java.awt.Insets(11, 20, 11, 20)
+    ui["TabbedPane.highlight"] = edge
+    ui["TabbedPane.light"] = edge
+    ui["TabbedPane.shadow"] = bg
+    ui["TabbedPane.darkShadow"] = bg
+    ui["TabbedPane.focus"] = accent
+    ui["ProgressBar.selectionForeground"] = bg
+    ui["ProgressBar.selectionBackground"] = text
 }
 
 private class ChessBlitzWindow(
@@ -55,10 +90,12 @@ private class ChessBlitzWindow(
     private val store: LocalStore,
     initialState: PersistentState,
 ) {
-    private val cloudSync: CloudSync = FirebaseRestSync(config.firebaseDatabaseUrl, config.firebaseAuthToken)
     private val chessCom = ChessComClient()
     private val engine = StockfishEngine(config.stockfishPath)
-    private var state = initialState
+    private var state = if (initialState.chessComUsername == null) initialState else initialState.copy(
+        preferredUsernames = (initialState.preferredUsernames + initialState.chessComUsername).distinct(),
+        chessComUsername = null,
+    )
     private var secondsPerMove = TIMER_OPTIONS.minByOrNull {
         kotlin.math.abs(it - initialState.puzzleSecondsPerMove.coerceIn(1, 60))
     } ?: 5
@@ -66,40 +103,34 @@ private class ChessBlitzWindow(
     private var stockfishReady = false
     private var importWorkerRunning = false
     private var analysisWorkerRunning = false
-    private var nextImportAttemptAt = 0L
+    private val nextImportAttemptAt = mutableMapOf<String, Long>()
     private var nextAnalysisAt = 0L
     private var importSampleNumber = 0L
-    private val analysisRepositoryState: Pair<GameAnalysisRepository?, String?> by lazy {
-        try {
-            GameAnalysisRepository(config.dataDirectory) to null
-        } catch (e: Exception) {
-            null to (e.message ?: e.javaClass.simpleName)
-        }
-    }
-    private val analysisRepository: GameAnalysisRepository? get() = analysisRepositoryState.first
-    private val analysisRepositoryError: String? get() = analysisRepositoryState.second
+    private var analysisRepository: GameAnalysisRepository? = null
+    private var storageLoading = false
+    private var nextStorageAttemptAt = 0L
+    private var apiLoading = false
+    private var nextApiRefreshAt = 0L
 
-    private val frame = JFrame("ChessBlitz — chess puzzles from your games")
-    private val usernameField = JTextField(22)
-    private val statusLabel = JLabel("Local puzzle data is stored on this device.")
+    private val frame = JFrame("ChessBlitz — Tactics trainer")
+    private val usernameField = JTextField(30)
+    private val statusLabel = JLabel("Loading puzzle catalog…")
     private val soundEffects = ChessSoundEffects(
         isEnabled = { soundEnabled },
         onError = { message -> SwingUtilities.invokeLater { statusLabel.text = message } },
     )
     private val progressLog = AnalysisProgressLog()
     private val progressArea = JTextArea()
-    private val startupProgressArea = JTextArea()
-    private val startupCountLabel = JLabel()
-    private val startupProgressBar = JProgressBar(0, PuzzleReadiness.MINIMUM_PUZZLES)
-    private var startupGateFrame: JFrame? = null
+    private val catalogCount = JLabel()
+    private val catalogProgress = JProgressBar(0, PuzzleReadiness.MINIMUM_PUZZLES)
     private val startButton = ChessButton("Start puzzle round", primary = true)
 
     private val boardPanel = ChessBoardPanel()
-    private val puzzleTitle = JLabel("Import and analyze games to build your puzzle set.")
+    private val puzzleTitle = JLabel("Ready when you are")
     private val timerBar = JProgressBar()
     private val puzzleStatus = JLabel("Each puzzle gives you $secondsPerMove seconds for one move.")
     private val contextLabel = JLabel("<html><div style='width:270px'>Game details appear here after an attempt.</div></html>")
-    private val hintButton = ChessButton("Hint", primary = true)
+    private val hintButton = ChessButton("Hint", primary = false)
     private val roundButton = ChessButton("Start round", primary = true)
     private val roundTimer = Timer(100) { updateTimer() }
     private val maintenanceTimer = Timer(15_000) { maintenanceTick() }
@@ -109,6 +140,7 @@ private class ChessBlitzWindow(
 
     fun show() {
         frame.defaultCloseOperation = JFrame.DISPOSE_ON_CLOSE
+        frame.iconImage = PieceArt.image('N')
         frame.minimumSize = Dimension(880, 660)
         frame.setSize(1120, 760)
         frame.setLocationRelativeTo(null)
@@ -125,92 +157,94 @@ private class ChessBlitzWindow(
                 engine.close()
             }
         })
-        usernameField.text = state.chessComUsername.orEmpty()
+        usernameField.text = state.preferredUsernames.joinToString(", ")
         state = state.copy(puzzleSecondsPerMove = secondsPerMove)
-        logProgress("Passive game import and Stockfish analysis are ready.")
-        startButton.isEnabled = PuzzleReadiness.isReady(state.puzzles)
-        if (state.chessComUsername != null && !PuzzleReadiness.isReady(state.puzzles)) {
-            showStartupGate()
-            logProgress("Waiting for ${PuzzleReadiness.MINIMUM_PUZZLES} verified mate-in-one/two puzzles before opening the app.")
-        } else {
-            openMainWindow()
-        }
-        prepareStockfish()
+        persist()
+        refreshReadiness()
+        frame.isVisible = true
+        logProgress(if (config.puzzleApiUrl == null) "Public game import and Stockfish analysis run in the background." else "Retrieving verified puzzles from the online catalog.")
+        if (config.puzzleApiUrl == null) prepareStockfish()
         maintenanceTick()
         maintenanceTimer.start()
     }
 
-    private fun showStartupGate() {
-        val gate = JFrame("ChessBlitz — preparing your puzzle set")
-        val panel = JPanel(BorderLayout(12, 12)).apply {
-            background = BG
-            border = BorderFactory.createEmptyBorder(18, 18, 18, 18)
-        }
-        startupCountLabel.foreground = TEXT
-        startupCountLabel.font = Font("Dialog", Font.BOLD, 16)
-        startupProgressBar.isStringPainted = true
-        startupProgressBar.foreground = Color(0x86, 0xC2, 0x6A)
-        startupProgressBar.background = PANEL
-        startupProgressArea.isEditable = false
-        startupProgressArea.lineWrap = true
-        startupProgressArea.wrapStyleWord = true
-        startupProgressArea.background = PANEL
-        startupProgressArea.foreground = TEXT
-        startupProgressArea.font = Font("Monospaced", Font.PLAIN, 12)
-        startupProgressArea.margin = java.awt.Insets(12, 12, 12, 12)
-        panel.add(JLabel("<html><b>Building your verified puzzle set</b><br/>ChessBlitz will open when it has at least ten confirmed mate-in-one or mate-in-two puzzles. Game import and analysis are running passively.</html>").apply {
-            foreground = TEXT
-        }, BorderLayout.NORTH)
-        panel.add(JScrollPane(startupProgressArea).apply {
-            border = BorderFactory.createLineBorder(EDGE)
-        }, BorderLayout.CENTER)
-        panel.add(JPanel(BorderLayout(8, 8)).apply {
-            background = BG
-            add(startupCountLabel, BorderLayout.NORTH)
-            add(startupProgressBar, BorderLayout.SOUTH)
-        }, BorderLayout.SOUTH)
-        gate.contentPane = panel
-        gate.defaultCloseOperation = JFrame.DO_NOTHING_ON_CLOSE
-        gate.minimumSize = Dimension(680, 460)
-        gate.setSize(760, 540)
-        gate.setLocationRelativeTo(null)
-        startupGateFrame = gate
-        updateStartupGate()
-        gate.isVisible = true
-    }
-
-    private fun openMainWindow() {
-        startupGateFrame?.dispose()
-        startupGateFrame = null
-        frame.isVisible = true
-    }
-
-    private fun updateStartupGate() {
+    private fun refreshReadiness() {
         val count = PuzzleReadiness.verifiedCount(state.puzzles)
-        startupCountLabel.text = "$count / ${PuzzleReadiness.MINIMUM_PUZZLES} verified puzzles found"
-        startupProgressBar.value = count.coerceAtMost(PuzzleReadiness.MINIMUM_PUZZLES)
-        startupProgressBar.string = "${startupProgressBar.value} / ${PuzzleReadiness.MINIMUM_PUZZLES}"
-        if (count >= PuzzleReadiness.MINIMUM_PUZZLES) openMainWindow()
+        catalogCount.text = "$count verified puzzles"
+        catalogProgress.value = count.coerceAtMost(PuzzleReadiness.MINIMUM_PUZZLES)
+        catalogProgress.string = if (count >= PuzzleReadiness.MINIMUM_PUZZLES) "Ready to play"
+            else "$count / ${PuzzleReadiness.MINIMUM_PUZZLES} ready"
+        startButton.isEnabled = count >= PuzzleReadiness.MINIMUM_PUZZLES
+        if (puzzleRound.snapshot().status in setOf(RoundStatus.IDLE, RoundStatus.EMPTY, RoundStatus.COMPLETE)) {
+            roundButton.isEnabled = startButton.isEnabled
+            hintButton.isEnabled = false
+        }
     }
 
-    private fun header(): JPanel {
-        val hero = javaClass.getResource("/images/chess-hero.jpg")?.let { ImageIcon(it).image }
-        return ChessHeroBanner(hero).apply {
-            border = BorderFactory.createLineBorder(EDGE)
-            add(JLabel("<html><span style='font-size:30px;font-weight:bold'>♟ ChessBlitz</span><br/><span style='font-size:13px'>TACTICS FROM YOUR GAMES. BUILT FOR THE NEXT MOVE.</span></html>").apply {
-                foreground = TEXT
-                font = Font("Dialog", Font.PLAIN, 16)
-                isOpaque = false
-                border = BorderFactory.createEmptyBorder(22, 24, 22, 10)
-            }, BorderLayout.WEST)
-            add(JLabel("<html><div style='text-align:right'><b>PERSONAL TACTICS STUDIO</b><br/>LOCAL-FIRST&nbsp;&nbsp;•&nbsp;&nbsp;STOCKFISH-POWERED</div></html>").apply {
-                foreground = TEXT
-                font = Font("Dialog", Font.PLAIN, 12)
-                isOpaque = false
-                border = BorderFactory.createEmptyBorder(22, 10, 22, 24)
-            }, BorderLayout.EAST)
-            toolTipText = "Chess pieces photograph — CC0, Wikimedia Commons"
-        }
+    private fun loadCatalog() {
+        storageLoading = true
+        val existingRepo = analysisRepository
+        val tags = state.preferredUsernames
+        object : SwingWorker<Pair<GameAnalysisRepository, Pair<List<Puzzle>, Set<String>>>, Unit>() {
+            override fun doInBackground(): Pair<GameAnalysisRepository, Pair<List<Puzzle>, Set<String>>> {
+                val repo = existingRepo ?: GameAnalysisRepository(config.dataDirectory, config.postgres)
+                return repo to (repo.loadPuzzles(preferredUsernames = tags).filter(Puzzle::isVerifiedMatePuzzle) to repo.loadAnalyzedGameIds())
+            }
+            override fun done() {
+                storageLoading = false
+                try {
+                    val (repo, catalog) = get()
+                    analysisRepository = repo
+                    val (puzzles, analyzed) = catalog
+                    this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(puzzles = (puzzles + this@ChessBlitzWindow.state.puzzles).distinctBy(Puzzle::id),
+                        analyzedGameIds = if (config.postgres != null && existingRepo == null) analyzed else this@ChessBlitzWindow.state.analyzedGameIds + analyzed)
+                    persist()
+                    refreshReadiness()
+                    logProgress("Loaded ${puzzles.size} verified puzzles from ${if (config.postgres == null) "local H2" else "PostgreSQL"}.")
+                } catch (_: Exception) {
+                    nextStorageAttemptAt = System.currentTimeMillis() + ANALYSIS_RETRY_MILLIS
+                    statusLabel.text = "Puzzle database unavailable. Check settings; cached puzzles still work."
+                    logProgress(statusLabel.text)
+                }
+                maintenanceTick()
+            }
+        }.execute()
+    }
+
+    private fun refreshRemoteCatalog() {
+        val url = config.puzzleApiUrl ?: return
+        val names = state.preferredUsernames
+        apiLoading = true
+        object : SwingWorker<List<Puzzle>, Unit>() {
+            override fun doInBackground() = PuzzleCatalogClient(url).fetch(names).filter(Puzzle::isVerifiedMatePuzzle)
+            override fun done() {
+                apiLoading = false
+                nextApiRefreshAt = System.currentTimeMillis() + 60_000
+                try {
+                    val incoming = get()
+                    this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(puzzles = (incoming + this@ChessBlitzWindow.state.puzzles).distinctBy(Puzzle::id))
+                    persist()
+                    refreshReadiness()
+                    statusLabel.text = "Online catalog refreshed: ${incoming.size} verified puzzles."
+                } catch (_: Exception) {
+                    statusLabel.text = "Online catalog unavailable; using cached puzzles."
+                }
+            }
+        }.execute()
+    }
+
+    private fun header(): JPanel = JPanel(BorderLayout(16, 0)).apply {
+        background = PANEL
+        border = BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, EDGE),
+            BorderFactory.createEmptyBorder(15, 22, 15, 22))
+        add(JLabel(ImageIcon(PieceArt.image('N')!!.getScaledInstance(48, 48, java.awt.Image.SCALE_SMOOTH))), BorderLayout.WEST)
+        add(JLabel("<html><span style='font-size:24px'><b>ChessBlitz</b></span><br/><span style='font-size:11px;color:#aabcb4'>Timed tactics trainer</span></html>").apply {
+            foreground = TEXT
+        }, BorderLayout.CENTER)
+        add(JLabel(if (config.puzzleApiUrl != null) "Online catalog" else if (config.postgres != null) "PostgreSQL catalog" else "Local catalog").apply {
+            foreground = MUTED
+            font = Font("Dialog", Font.PLAIN, 12)
+        }, BorderLayout.EAST)
     }
 
     private fun tabs(): JTabbedPane {
@@ -218,8 +252,8 @@ private class ChessBlitzWindow(
         javax.swing.UIManager.put("TabbedPane.selected", PANEL)
         javax.swing.UIManager.put("TabbedPane.foreground", TEXT)
         tabbedPane = JTabbedPane().apply {
-            addTab("Analysis log", analysisTab())
-            addTab("Puzzle round", roundTab())
+            addTab("Home", analysisTab())
+            addTab("Play", roundTab())
             addTab("Settings", settingsTab())
             background = BG
             foreground = TEXT
@@ -268,7 +302,7 @@ private class ChessBlitzWindow(
                 BorderFactory.createLineBorder(EDGE),
                 BorderFactory.createEmptyBorder(18, 18, 18, 18),
             )
-            add(JLabel("<html><b>Puzzle timer</b><br/>Choose the time allowed for each move. This preference is saved locally and does not require an .env setting.</html>").apply {
+            add(JLabel("<html><b>Puzzle timer</b><br/>Time allowed for each move.</html>").apply {
                 foreground = TEXT
             }, BorderLayout.CENTER)
             add(JPanel(BorderLayout(8, 0)).apply {
@@ -295,8 +329,28 @@ private class ChessBlitzWindow(
                 }
             }
         }
-        panel.add(soundToggle, BorderLayout.CENTER)
-        panel.add(card, BorderLayout.NORTH)
+        usernameField.background = BG
+        usernameField.foreground = TEXT
+        usernameField.caretColor = TEXT
+        usernameField.toolTipText = "Optional public Chess.com usernames, separated by commas"
+        val sourceCard = JPanel(BorderLayout(10, 10)).apply {
+            background = PANEL
+            border = BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(EDGE),
+                BorderFactory.createEmptyBorder(18, 18, 18, 18))
+            add(JLabel("<html><b>Preferred players (optional)</b><br/>Enter public Chess.com usernames separated by commas. Matching games are prioritised; leave blank for the general catalog.</html>").apply { foreground = TEXT }, BorderLayout.NORTH)
+            add(usernameField, BorderLayout.CENTER)
+            add(ChessButton("Save tags", primary = true).apply { addActionListener { saveTags() } }, BorderLayout.EAST)
+        }
+        val cards = JPanel().apply {
+            layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
+            background = BG
+            add(card)
+            add(javax.swing.Box.createVerticalStrut(12))
+            add(sourceCard)
+            add(javax.swing.Box.createVerticalStrut(12))
+            add(soundToggle.apply { alignmentX = 0.5f })
+        }
+        panel.add(cards, BorderLayout.NORTH)
         return panel
     }
 
@@ -305,26 +359,22 @@ private class ChessBlitzWindow(
             background = BG
             border = BorderFactory.createEmptyBorder(18, 18, 18, 18)
         }
-        val onboarding = JPanel(BorderLayout(8, 8)).apply {
+        val actions = JPanel(BorderLayout(16, 16)).apply {
             background = PANEL
-            border = BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(EDGE),
-                BorderFactory.createEmptyBorder(14, 14, 14, 14),
-            )
-            add(JLabel("<html><b>Connect a public Chess.com profile</b><br/>No password or Chess.com login is collected. Public games are imported and checked for verified mate-in-one/two puzzles in the background.</html>").apply {
-                foreground = TEXT
-            }, BorderLayout.NORTH)
-            add(JPanel().apply {
+            border = BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(EDGE),
+                BorderFactory.createEmptyBorder(20, 20, 20, 20))
+            val title = JLabel("Train your tactics").apply { foreground = TEXT; font = Font("Dialog", Font.BOLD, 24) }
+            val summary = JPanel(BorderLayout(0, 8)).apply {
                 background = PANEL
-                add(JLabel("Username").apply { foreground = TEXT })
-                add(usernameField)
-                add(ChessButton("Save profile", primary = true).apply { addActionListener { saveProfile() } })
-            }, BorderLayout.CENTER)
-        }
-        val actions = JPanel(BorderLayout(10, 0)).apply {
-            background = BG
-            add(JLabel("Import and low-priority analysis continue while you solve.").apply { foreground = MUTED }, BorderLayout.CENTER)
-            add(startButton, BorderLayout.EAST)
+                add(title, BorderLayout.NORTH)
+                add(catalogCount.apply { foreground = MUTED; font = Font("Dialog", Font.BOLD, 15) }, BorderLayout.CENTER)
+                add(catalogProgress.apply {
+                    isStringPainted = true; foreground = ACCENT; background = BG
+                    preferredSize = Dimension(220, 18)
+                }, BorderLayout.SOUTH)
+            }
+            add(summary, BorderLayout.CENTER)
+            add(JPanel(java.awt.GridBagLayout()).apply { background = PANEL; add(startButton) }, BorderLayout.EAST)
         }
         startButton.addActionListener { beginRound() }
         progressArea.isEditable = false
@@ -336,15 +386,13 @@ private class ChessBlitzWindow(
         progressArea.margin = java.awt.Insets(12, 12, 12, 12)
         val logPanel = JPanel(BorderLayout(6, 6)).apply {
             background = BG
-            add(JLabel("Passive analysis progress").apply { foreground = TEXT }, BorderLayout.NORTH)
+            add(JLabel("Background activity").apply { foreground = TEXT }, BorderLayout.NORTH)
             add(JScrollPane(progressArea).apply {
                 border = BorderFactory.createLineBorder(EDGE)
             }, BorderLayout.CENTER)
         }
-        panel.add(onboarding, BorderLayout.NORTH)
-        panel.add(actions, BorderLayout.CENTER)
-        panel.add(logPanel, BorderLayout.SOUTH)
-        logPanel.preferredSize = Dimension(800, 340)
+        panel.add(actions, BorderLayout.NORTH)
+        panel.add(logPanel, BorderLayout.CENTER)
         return panel
     }
 
@@ -355,8 +403,6 @@ private class ChessBlitzWindow(
             val lines = progressLog.append("[$timestamp] $message")
             progressArea.text = lines.joinToString("\n")
             progressArea.caretPosition = progressArea.document.length
-            startupProgressArea.text = lines.joinToString("\n")
-            startupProgressArea.caretPosition = startupProgressArea.document.length
         }
         if (SwingUtilities.isEventDispatchThread()) update() else SwingUtilities.invokeLater(update)
     }
@@ -413,6 +459,8 @@ private class ChessBlitzWindow(
         timerBar.maximum = secondsPerMove * 10
         timerBar.value = timerBar.maximum
         timerBar.isStringPainted = true
+        timerBar.foreground = ACCENT
+        timerBar.background = BG
         timerBar.string = "$secondsPerMove.0 s"
         val right = JPanel(BorderLayout(8, 12)).apply {
             background = PANEL
@@ -457,7 +505,7 @@ private class ChessBlitzWindow(
             override fun mouseClicked(event: java.awt.event.MouseEvent) {
                 val url = puzzleRound.snapshot().puzzle?.gameUrl ?: return
                 try {
-                    if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI(url))
+                    if (Desktop.isDesktopSupported() && URI(url).scheme == "https") Desktop.getDesktop().browse(URI(url))
                     else statusLabel.text = url
                 } catch (e: Exception) {
                     statusLabel.text = "Could not open game link: ${e.message}"
@@ -470,39 +518,55 @@ private class ChessBlitzWindow(
         return panel
     }
 
-    private fun saveProfile() {
-        val username = usernameField.text.trim()
-        if (!username.matches(Regex("[A-Za-z0-9_-]{1,25}"))) {
-            statusLabel.text = "Enter a valid Chess.com username (letters, numbers, _ or -)."
+    private fun saveTags() {
+        val names = try { PuzzleSources.parse(usernameField.text) } catch (e: IllegalArgumentException) {
+            statusLabel.text = e.message
             return
         }
-        state = state.copy(chessComUsername = username)
-        if (!persist()) return
-        statusLabel.text = "Profile saved locally for @$username. No password is stored."
-        logProgress("Saved local profile for @$username; background import is queued.")
+        val old = state
+        state = state.copy(preferredUsernames = names, chessComUsername = null)
+        if (!persist()) { state = old; return }
+        usernameField.text = names.joinToString(", ")
+        nextApiRefreshAt = 0L
+        nextAnalysisAt = 0L
+        statusLabel.text = if (names.isEmpty()) "Player tags cleared. Using the general catalog."
+            else "Preferred players saved: ${names.joinToString(", ")}."
+        logProgress(statusLabel.text)
+        if (analysisRepository != null && !storageLoading && config.puzzleApiUrl == null) loadCatalog()
         maintenanceTick()
     }
 
     private fun maintenanceTick() {
-        if (!::tabbedPane.isInitialized) return
-        val username = state.chessComUsername ?: return
+        if (!::tabbedPane.isInitialized || storageLoading) return
         val now = System.currentTimeMillis()
-        val lastImport = state.lastImportAt ?: 0L
-        val needsBroaderSample = !PuzzleReadiness.isReady(state.puzzles) &&
-            state.games.all { it.id in state.analyzedGameIds }
-        if (!importWorkerRunning &&
-            now >= nextImportAttemptAt &&
-            (needsBroaderSample || lastImport == 0L || now - lastImport >= IMPORT_INTERVAL_MILLIS)
-        ) {
-            runBackgroundImport(username)
+        if (config.puzzleApiUrl != null) {
+            if (!apiLoading && now >= nextApiRefreshAt) refreshRemoteCatalog()
+            return
+        }
+        if (analysisRepository == null) {
+            if (!storageLoading && now >= nextStorageAttemptAt) loadCatalog()
+            return
+        }
+        val sources = (state.preferredUsernames + config.defaultSources).distinct()
+        val pending = state.games.filterNot { it.id in state.analyzedGameIds }
+            .mapNotNull { game -> PuzzleSources.playerFor(game, sources)?.let { game to it } }
+        val due = sources.filter { now >= (nextImportAttemptAt[it] ?: 0L) }
+            .firstOrNull { source ->
+                val last = state.sourceImportTimes[source] ?: 0L
+                last == 0L || now - last >= IMPORT_INTERVAL_MILLIS
+            }
+        val needsBroaderSample = !PuzzleReadiness.isReady(state.puzzles) && pending.isEmpty()
+        val importSource = due ?: if (needsBroaderSample)
+            sources.filter { now >= (nextImportAttemptAt[it] ?: 0L) }
+                .minByOrNull { state.sourceImportTimes[it] ?: 0L } else null
+        if (!importWorkerRunning && !analysisWorkerRunning && importSource != null) {
+            runBackgroundImport(importSource)
             return
         }
         if (!stockfishReady || importWorkerRunning || analysisWorkerRunning ||
-            (PuzzleReadiness.isReady(state.puzzles) && now < nextAnalysisAt)
-        ) return
-        val game = state.games
-            .filterNot { it.id in state.analyzedGameIds }
-            .shuffled(java.util.Random(config.samplingSeed xor state.analyzedGameIds.size.toLong()))
+            (PuzzleReadiness.isReady(state.puzzles) && now < nextAnalysisAt)) return
+        val (game, username) = pending.shuffled(java.util.Random(config.samplingSeed xor state.analyzedGameIds.size.toLong()))
+            .sortedBy { (_, user) -> if (state.preferredUsernames.any { it.equals(user, true) }) 0 else 1 }
             .firstOrNull() ?: return
         runBackgroundAnalysis(game, username)
     }
@@ -538,14 +602,15 @@ private class ChessBlitzWindow(
                     this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(
                         games = merged,
                         lastImportAt = System.currentTimeMillis(),
+                        sourceImportTimes = this@ChessBlitzWindow.state.sourceImportTimes + (username to System.currentTimeMillis()),
                     )
                     if (!persist()) {
                         this@ChessBlitzWindow.state = previousState
-                        nextImportAttemptAt = System.currentTimeMillis() + IMPORT_RETRY_MILLIS
+                        nextImportAttemptAt[username] = System.currentTimeMillis() + IMPORT_RETRY_MILLIS
                         return
                     }
                     val newlyImported = merged.size - previousState.games.size
-                    nextImportAttemptAt = if (
+                    nextImportAttemptAt[username] = if (
                         !PuzzleReadiness.isReady(this@ChessBlitzWindow.state.puzzles) &&
                         newlyImported == 0
                     ) {
@@ -555,9 +620,8 @@ private class ChessBlitzWindow(
                     }
                     statusLabel.text = "Background import checked ${fetched.size} games; ${merged.size} available locally."
                     logProgress("Import complete: ${fetched.size} games fetched; ${merged.size} unique games available for analysis.")
-                    syncCloud()
                 } catch (e: Exception) {
-                    nextImportAttemptAt = System.currentTimeMillis() + IMPORT_RETRY_MILLIS
+                    nextImportAttemptAt[username] = System.currentTimeMillis() + IMPORT_RETRY_MILLIS
                     val message = "Background import failed and will retry later: ${e.cause?.message ?: e.message}"
                     statusLabel.text = message
                     logProgress(message)
@@ -578,14 +642,17 @@ private class ChessBlitzWindow(
                 val backgroundEngine = BackgroundAnalysisEngine(
                     delegate = engine,
                 )
-                val analysis = PuzzleAnalyzer(
+                val analyzer = PuzzleAnalyzer(
                     backgroundEngine,
                     samplingSeed = config.samplingSeed,
                     onProgress = ::publish,
+                    includeFoundMates = true,
                 )
-                    .analyzeGameDetailed(game, username)
+                val first = analyzer.analyzeGameDetailed(game, username)
+                val other = analyzer.analyzeGameDetailed(game, if (game.white.equals(username, true)) game.black else game.white)
+                val analysis = first.copy(positions = first.positions + other.positions, puzzles = first.puzzles + other.puzzles)
                 val repository = analysisRepository
-                    ?: throw IllegalStateException("Analysis database unavailable: $analysisRepositoryError")
+                    ?: throw IllegalStateException("Analysis database unavailable")
                 repository.save(analysis)
                 return analysis
             }
@@ -600,7 +667,7 @@ private class ChessBlitzWindow(
                     val analysis = get()
                     val previousState = this@ChessBlitzWindow.state
                     this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(
-                        puzzles = (analysis.puzzles.filter(Puzzle::isVerifiedMatePuzzle) + previousState.puzzles)
+                        puzzles = (analysis.puzzles.filter(Puzzle::isVerifiedMatePuzzle) + previousState.puzzles.filterNot { it.gameId == game.id })
                             .filter(Puzzle::isVerifiedMatePuzzle)
                             .distinctBy(Puzzle::id),
                         analyzedGameIds = this@ChessBlitzWindow.state.analyzedGameIds + game.id,
@@ -614,17 +681,15 @@ private class ChessBlitzWindow(
                     statusLabel.text = "Analysis complete; $count verified mate-in-one/two puzzles saved from ${this@ChessBlitzWindow.state.analyzedGameIds.size} games."
                     logProgress("Finished ${game.white} vs ${game.black}: ${analysis.positions.size} positions checked; ${analysis.puzzles.size} mate-in-one/two puzzles verified; $count / ${PuzzleReadiness.MINIMUM_PUZZLES} ready.")
                     logProgress("Background analysis remains active during puzzle play; scanning continues across unanalyzed games.")
-                    startButton.isEnabled = PuzzleReadiness.isReady(this@ChessBlitzWindow.state.puzzles)
-                    updateStartupGate()
+                    refreshReadiness()
                     nextAnalysisAt = if (PuzzleReadiness.isReady(this@ChessBlitzWindow.state.puzzles)) {
                         System.currentTimeMillis() + ANALYSIS_INTERVAL_MILLIS
                     } else {
                         0L
                     }
-                    syncCloud()
                 } catch (e: Exception) {
                     nextAnalysisAt = System.currentTimeMillis() + ANALYSIS_RETRY_MILLIS
-                    val message = "Background analysis failed and will retry later: ${e.cause?.message ?: e.message}"
+                    val message = "Background analysis failed; will retry. Check the engine and database configuration."
                     statusLabel.text = message
                     logProgress(message)
                 } finally {
@@ -644,14 +709,14 @@ private class ChessBlitzWindow(
             tabbedPane.selectedIndex = PUZZLE_TAB_INDEX
             return
         }
-        val seed = config.samplingSeed xor (state.chessComUsername?.hashCode()?.toLong() ?: 0L)
+        val seed = config.samplingSeed xor System.currentTimeMillis()
         val snapshot = PuzzleRoundLauncher(tabbedPane, puzzleRound)
-            .start(state.puzzles.filter(Puzzle::isVerifiedMatePuzzle).shuffled(java.util.Random(seed)))
+            .start(PuzzleSources.prioritise(state.puzzles.filter(Puzzle::isVerifiedMatePuzzle).shuffled(java.util.Random(seed)), state.preferredUsernames, state.games).take(config.puzzleTargetCount))
         if (snapshot.status == RoundStatus.EMPTY) {
             roundTimer.stop()
             puzzleTitle.text = "No puzzles yet"
-            setPuzzleStatus("Your games are being collected and analyzed automatically.")
-            contextLabel.text = "<html><div style='width:270px'>Save your Chess.com username. Games and analysis will be added automatically in the background.</div></html>"
+            setPuzzleStatus("Public games are being collected and analyzed automatically.")
+            contextLabel.text = "<html><div style='width:270px'>Public archive games are collected in the background. You may set preferred players in Settings.</div></html>"
             boardPanel.setPosition(ChessPosition.initial().fen(), false, false) {}
             timerBar.value = 0
             roundButton.text = "Start round"
@@ -685,7 +750,12 @@ private class ChessBlitzWindow(
         } else {
             "You're playing as $playerSide. Find the move that meets the puzzle's goal."
         })
-        contextLabel.text = "<html><div style='width:270px'>Game context will be revealed when you finish this puzzle.</div></html>"
+        val game = state.games.firstOrNull { it.id == puzzle.gameId }
+        val white = puzzle.whitePlayer ?: game?.white
+        val black = puzzle.blackPlayer ?: game?.black
+        val tagged = listOfNotNull(white, black).any { p -> state.preferredUsernames.any { it.equals(p, true) } }
+        val intro = if (tagged) "<b>${escapeHtml(white.orEmpty())} vs ${escapeHtml(black.orEmpty())}</b><br/>From a preferred player's game.<br/><br/>" else ""
+        contextLabel.text = "<html><div style='width:270px'>${intro}Original game details appear after your attempt.</div></html>"
         boardPanel.setPosition(puzzle.fen, board.sideToMove() == "BLACK", true, ::submitMove)
         applyHint(snapshot)
         hintButton.isEnabled = true
@@ -738,7 +808,7 @@ private class ChessBlitzWindow(
         }
         if (snapshot.status == RoundStatus.SOLVED) {
             soundEffects.correct()
-            val message = if (snapshot.puzzle?.kind == PuzzleKind.MISSED_MATE) {
+            val message = if (snapshot.puzzle?.forcedMateIn != null) {
                 "Checkmate! You found the complete line."
             } else {
                 "Correct! You met the puzzle's goal."
@@ -834,30 +904,20 @@ private class ChessBlitzWindow(
             "Solution"
         }
 
-        val solution = if (puzzle.kind == PuzzleKind.MISSED_MATE) {
+        val solution = if (puzzle.forcedMateIn != null) {
             puzzle.solutionLine.joinToString(" ")
         } else {
             puzzle.solutionUci
         }
-        contextLabel.text = "<html><div style='width:270px'><b>${escapeHtml(puzzle.explanation)}</b><br/><br/>You played: $playerSide<br/>Played on: $day<br/>Result: ${escapeHtml(puzzle.result)}<br/>Opponent: ${escapeHtml(puzzle.opponent)}<br/>$answerLabel: ${escapeHtml(solution)}<br/><a href='${escapeHtml(puzzle.gameUrl)}'>Open original game</a></div></html>"
+        val game = state.games.firstOrNull { it.id == puzzle.gameId }
+        val context = PuzzleSources.taggedContext(puzzle, game, state.preferredUsernames)
+        val taggedBlurb = context?.let { "<b>${escapeHtml(it)}</b><br/><br/>" }.orEmpty()
+        val original = puzzle.originalMove?.let { "Original move: ${escapeHtml(it)}<br/>" }.orEmpty()
+        contextLabel.text = "<html><div style='width:270px'>${taggedBlurb}Playing side: $playerSide<br/>Played on: $day<br/>Result for moving side: ${escapeHtml(puzzle.result)}<br/>Opponent: ${escapeHtml(puzzle.opponent)}<br/>${original}$answerLabel: ${escapeHtml(solution)}<br/><a href='${escapeHtml(puzzle.gameUrl)}'>Open original game</a></div></html>"
     }
 
     private fun setPuzzleStatus(message: String) {
         puzzleStatus.text = "<html><div style='width:270px'>${escapeHtml(message)}</div></html>"
-    }
-
-    private fun syncCloud() {
-        if (!cloudSync.isConfigured()) return
-        val username = state.chessComUsername ?: return
-        val snapshot = CloudSnapshot(username, System.currentTimeMillis(), state.games.size, state.puzzles)
-        Thread({
-            try {
-                val result = cloudSync.sync(snapshot)
-                SwingUtilities.invokeLater { statusLabel.text = result }
-            } catch (e: Exception) {
-                SwingUtilities.invokeLater { statusLabel.text = "Local save succeeded; cloud sync failed: ${e.message}" }
-            }
-        }, "cloud-sync").apply { isDaemon = true; start() }
     }
 
     private fun persist(): Boolean {
@@ -881,11 +941,12 @@ private class ChessBlitzWindow(
         const val ANALYSIS_RETRY_MILLIS = 5 * 60 * 1000L
         const val BOOTSTRAP_IMPORT_RETRY_MILLIS = 60 * 1000L
         val TIMER_OPTIONS = listOf(3, 5, 10, 15, 20, 30, 60)
-        val BG = Color(0x15, 0x1D, 0x19)
-        val PANEL = Color(0x20, 0x2C, 0x25)
-        val EDGE = Color(0x3B, 0x50, 0x43)
-        val TEXT = Color(0xF1, 0xF3, 0xE9)
-        val MUTED = Color(0xB3, 0xC0, 0xB6)
+        val BG = Color(0x13, 0x1E, 0x1D)
+        val PANEL = Color(0x20, 0x30, 0x2E)
+        val EDGE = Color(0x3B, 0x52, 0x4E)
+        val TEXT = Color(0xF5, 0xF1, 0xE8)
+        val MUTED = Color(0xB5, 0xC7, 0xC0)
+        val ACCENT = Color(0x92, 0xC6, 0xAA)
     }
 
 }
