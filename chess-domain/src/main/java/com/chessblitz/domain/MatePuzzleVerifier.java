@@ -21,22 +21,36 @@ public final class MatePuzzleVerifier {
             return false;
         }
 
-        String defender = root.sideToMove();
-        List<ChessPosition.LegalMove> replies = root.legalMoves();
+        return everyReplyAllowsMate(root);
+    }
+
+    /**
+     * Whether a legal candidate forces mate within the remaining attacker turns.
+     * Catalogs currently contain mate-in-one and mate-in-two puzzles only.
+     * This is an exact board search, not a comparison to the stored principal variation.
+     */
+    public static boolean isForcingMove(ChessPosition position, String move, int remainingMoves) {
+        if (remainingMoves < 1 || remainingMoves > 2 || move == null) return false;
+        ChessPosition after = position.copy();
+        if (!after.play(move)) return false;
+        if (after.isCheckmate()) return true;
+        return remainingMoves == 2 && everyReplyAllowsMate(after);
+    }
+
+    public static String firstForcingMove(ChessPosition position, int remainingMoves) {
+        return position.legalMoves().stream().map(ChessPosition.LegalMove::uci).sorted()
+                .filter(move -> isForcingMove(position, move, remainingMoves))
+                .findFirst().orElse(null);
+    }
+
+    private static boolean everyReplyAllowsMate(ChessPosition afterMove) {
+        if (afterMove.isCheckmate() || afterMove.isStalemate()) return false;
+        List<ChessPosition.LegalMove> replies = afterMove.legalMoves();
         if (replies.isEmpty()) return false;
         for (ChessPosition.LegalMove reply : replies) {
-            ChessPosition afterReply = root.copy();
+            ChessPosition afterReply = afterMove.copy();
             if (!afterReply.play(reply.uci()) || afterReply.isCheckmate() || afterReply.isStalemate()) return false;
-            boolean hasMate = false;
-            for (ChessPosition.LegalMove response : afterReply.legalMoves()) {
-                ChessPosition afterMate = afterReply.copy();
-                if (afterMate.play(response.uci()) && afterMate.isCheckmate()
-                        && afterMate.sideToMove().equals(defender)) {
-                    hasMate = true;
-                    break;
-                }
-            }
-            if (!hasMate) return false;
+            if (firstForcingMove(afterReply, 1) == null) return false;
         }
         return true;
     }

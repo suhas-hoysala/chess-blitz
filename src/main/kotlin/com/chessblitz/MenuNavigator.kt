@@ -3,7 +3,7 @@ package com.chessblitz
 import java.awt.CardLayout
 import javax.swing.JPanel
 
-internal enum class MenuScreen { HOME, PLAY, SETTINGS, ACTIVITY }
+internal enum class MenuScreen { HOME, PLAY, SETTINGS, LOGS }
 
 /** Keep each screen mounted so returning from another screen preserves the round and log. */
 internal class MenuNavigator : JPanel(CardLayout()) {

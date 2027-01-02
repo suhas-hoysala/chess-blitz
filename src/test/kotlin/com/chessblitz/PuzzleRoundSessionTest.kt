@@ -90,38 +90,97 @@ class PuzzleRoundSessionTest {
     }
 
     @Test
-    fun `mate puzzle prompts for each player move and plays opponent replies automatically`() {
-        val board = ChessPosition.initial()
-        listOf("e2e4", "e7e5").forEach { uci ->
-            check(board.play(uci))
-        }
+    fun `reported Chess com game accepts all three mating knight moves after Bc5 and Kh1`() {
+        // Holz1987 – aperysnumber, 27 October 2025, 25...Bc5+ 26.Kh1.
+        // FEN from the public game's PGN just before Black's missed mate in two.
         val puzzle = puzzle().copy(
-            fen = board.fen(),
-            solutionUci = "d1h5",
+            fen = "5bkr/R6p/6p1/7r/P7/1PNp1P2/3P2Pn/R1B3K1 b - a3 0 25",
+            solutionUci = "f8c5",
             kind = PuzzleKind.MISSED_MATE,
-            solutionLine = listOf("d1h5", "b8c6", "f1c4", "g8f6", "h5f7"),
+            solutionLine = listOf("f8c5", "g1h1", "h2f1"),
+            mateIn = 2,
+            gameUrl = "https://www.chess.com/game/live/144795687504",
         )
+        assertTrue(puzzle.isVerifiedPuzzle())
         val round = PuzzleRoundSession(perMoveSeconds = 5, nowNanos = { 0L })
-        round.start(listOf(puzzle))
+        for (kind in listOf(PuzzleKind.MISSED_MATE, PuzzleKind.FOUND_MATE)) {
+            for (mate in listOf("h2f1", "h2f3", "h2g4")) {
+                val started = round.start(listOf(puzzle.copy(kind = kind)))
+                // ...g5 only mates against a cooperative Kh1, not all defenses.
+                val cooperative = round.submitMove("g6g5")
+                assertEquals(false, cooperative.moveWasCorrect)
+                assertEquals(started.currentFen, cooperative.currentFen)
+                val first = round.submitMove("f8c5")
+                assertEquals(RoundStatus.ACTIVE, first.status)
+                assertEquals("g1h1", first.lastMove)
+                assertEquals("h2f1", first.expectedMove)
+                val wrong = round.submitMove("h7h6")
+                assertEquals(false, wrong.moveWasCorrect)
+                assertEquals(first.currentFen, wrong.currentFen)
+                val solved = round.submitMove(mate)
+                assertTrue(ChessPosition.fromFen(solved.currentFen!!).isCheckmate())
+                assertEquals(RoundStatus.SOLVED, solved.status)
+                assertEquals(mate, solved.lastMove)
+                assertEquals(listOf("f8c5", "g1h1", mate), solved.playedLine)
+                assertEquals(solved.currentFen, PuzzleMoveReview(puzzle, true, playedLine = solved.playedLine).current.fen)
+                assertEquals(RoundStatus.COMPLETE, round.advance().status)
+            }
+        }
+    }
 
-        val firstMove = round.submitMove("d1h5")
-        val fenAfterFirstReply = ChessPosition.fromFen(firstMove.currentFen!!)
-        val wrongMove = round.submitMove("f1b5")
-        val secondMove = round.submitMove("f1c4")
-        val finalMove = round.submitMove("h5f7")
+    @Test
+    fun `alternative first moves get legal replies and hints for the actual branch`() {
+        val puzzle = puzzle().copy(
+            fen = "k7/7p/1QK5/8/8/8/P7/8 w - - 0 1",
+            solutionUci = "b6a6",
+            kind = PuzzleKind.MISSED_MATE,
+            solutionLine = listOf("b6a6", "a8b8", "a6b7"),
+            mateIn = 2,
+        )
+        // Enumerated from the board, including the immediate mate b6b7.
+        val firstMoves = setOf("a2a3", "a2a4", "b6b1", "b6b2", "b6b3", "b6b4", "b6b5",
+            "b6a6", "b6b7", "b6c7", "c6c7")
+        val round = PuzzleRoundSession(5) { 0L }
+        for (move in ChessPosition.fromFen(puzzle.fen).legalMoves()) {
+            val started = round.start(listOf(puzzle))
+            val first = round.submitMove(move.uci())
+            assertEquals(move.uci() in firstMoves, first.moveWasCorrect, move.uci())
+            if (move.uci() !in firstMoves) {
+                assertEquals(started.currentFen, first.currentFen)
+                continue
+            }
+            if (first.status == RoundStatus.SOLVED) {
+                assertEquals("b6b7", move.uci())
+                assertEquals(listOf("b6b7"), first.playedLine)
+                continue
+            }
+            assertEquals(2, first.playedLine.size)
+            assertEquals(move.uci(), first.playedLine.first())
+            assertEquals(first.expectedMove, round.requestHint().expectedMove)
+            val board = ChessPosition.fromFen(first.currentFen!!)
+            assertEquals("WHITE", board.sideToMove())
+            assertTrue(com.chessblitz.domain.MatePuzzleVerifier.isForcingMove(board, first.expectedMove, 1))
+            val final = round.submitMove(first.expectedMove!!)
+            assertEquals(RoundStatus.SOLVED, final.status)
+            assertTrue(ChessPosition.fromFen(final.currentFen!!).isCheckmate())
+        }
+    }
 
-        assertEquals(RoundStatus.ACTIVE, firstMove.status)
-        assertEquals("f1c4", firstMove.expectedMove)
-        assertEquals("b8c6", firstMove.lastMove)
-        assertEquals("WHITE", fenAfterFirstReply.sideToMove())
-        assertEquals(false, wrongMove.moveWasCorrect)
-        assertEquals(firstMove.currentFen, wrongMove.currentFen)
-        assertEquals(RoundStatus.ACTIVE, secondMove.status)
-        assertEquals("h5f7", secondMove.expectedMove)
-        assertEquals(RoundStatus.SOLVED, finalMove.status)
-        assertEquals("h5f7", finalMove.lastMove)
-        assertTrue(ChessPosition.fromFen(finalMove.currentFen!!).isCheckmate())
-        assertEquals(RoundStatus.COMPLETE, round.advance().status)
+    @Test
+    fun `all legal mate in one alternatives also solve a standalone puzzle`() {
+        val board = ChessPosition.fromFen("5bkr/R6p/6p1/7r/P7/1PNp1P2/3P2Pn/R1B3K1 b - a3 0 25")
+        check(board.play("f8c5"))
+        check(board.play("g1h1"))
+        val puzzle = puzzle().copy(fen = board.fen(), kind = PuzzleKind.MISSED_MATE,
+            solutionUci = "h2f1", solutionLine = listOf("h2f1"), mateIn = 1)
+        val round = PuzzleRoundSession(5) { 0L }
+        val mates = setOf("h2f1", "h2f3", "h2g4")
+        for (move in board.legalMoves()) {
+            round.start(listOf(puzzle))
+            val result = round.submitMove(move.uci())
+            assertEquals(move.uci() in mates, result.moveWasCorrect, move.uci())
+            assertEquals(if (move.uci() in mates) RoundStatus.SOLVED else RoundStatus.ACTIVE, result.status)
+        }
     }
 
     @Test

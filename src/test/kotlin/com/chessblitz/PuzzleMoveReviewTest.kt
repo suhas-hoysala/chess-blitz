@@ -50,6 +50,34 @@ class PuzzleMoveReviewTest {
         }
     }
 
+    @Test fun `replay follows the actual alternate mate rather than the saved principal variation`() {
+        val puzzle = puzzle().copy(
+            fen = "5bkr/R6p/6p1/7r/P7/1PNp1P2/3P2Pn/R1B3K1 b - a3 0 25",
+            solutionUci = "f8c5", solutionLine = listOf("f8c5", "g1h1", "h2f1"),
+        )
+        val round = PuzzleRoundSession(5) { 0L }
+        round.start(listOf(puzzle))
+        round.submitMove("f8c5")
+        val solved = round.submitMove("h2f3")
+        assertEquals(RoundStatus.SOLVED, solved.status)
+        SwingUtilities.invokeAndWait {
+            var shown: ReviewPosition? = null
+            val controls = PuzzleReviewControls { shown = it }
+            controls.showSolution(puzzle, solved = true, playedLine = solved.playedLine)
+            val (previous, next) = controls.components.filterIsInstance<JButton>()
+            assertEquals(solved.currentFen, shown!!.fen)
+            assertEquals("h2f3", shown!!.lastMove)
+            previous.doClick(0)
+            assertEquals("g1h1", shown!!.lastMove)
+            previous.doClick(0)
+            assertEquals("f8c5", shown!!.lastMove)
+            repeat(2) { next.doClick(0) }
+            assertEquals(solved.currentFen, shown!!.fen)
+            assertEquals("h2f3", shown!!.lastMove)
+            assertTrue(ChessPosition.fromFen(shown!!.fen).isCheckmate())
+        }
+    }
+
     @Test fun `give up reveals a playable solution starting at its root and menu navigation preserves screen state`() {
         val puzzle = puzzle()
         val review = PuzzleMoveReview(puzzle, atEnd = false)
@@ -62,7 +90,7 @@ class PuzzleMoveReviewTest {
             val navigator = MenuNavigator()
             val panels = MenuScreen.entries.associateWith { JPanel() }
             panels.forEach { (screen, panel) -> navigator.register(screen, panel) }
-            for (screen in listOf(MenuScreen.HOME, MenuScreen.PLAY, MenuScreen.SETTINGS, MenuScreen.ACTIVITY, MenuScreen.PLAY)) {
+            for (screen in listOf(MenuScreen.HOME, MenuScreen.PLAY, MenuScreen.SETTINGS, MenuScreen.LOGS, MenuScreen.SETTINGS, MenuScreen.PLAY)) {
                 navigator.showScreen(screen)
                 assertEquals(screen, navigator.currentScreen)
                 assertTrue(panels.getValue(screen).isVisible)
