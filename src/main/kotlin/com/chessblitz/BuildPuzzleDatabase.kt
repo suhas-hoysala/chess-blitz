@@ -44,8 +44,9 @@ internal data class PuzzleBuildResult(
 internal class PuzzleDatabaseBuilder(
     private val repository: GameAnalysisRepository,
     private val fetchGames: (String, Long) -> Sequence<List<ChessGame>>,
-    private val analyzeGame: (ChessGame, String) -> GameAnalysisResult,
+    private val analyzeGame: (ChessGame, String, Set<PuzzleCondition>) -> GameAnalysisResult,
     private val log: (String) -> Unit = {},
+    private val requiredConditions: Set<PuzzleCondition> = PuzzleCondition.all,
 ) {
     fun build(
         options: PuzzleBuildOptions,
@@ -61,29 +62,42 @@ internal class PuzzleDatabaseBuilder(
         fun result() = PuzzleBuildResult(verified, analyzed, options.target, archivesComplete)
         log("Catalog contains ${progress()} verified puzzles.")
         if (targetReached()) return result()
-        val completed = repository.loadAnalyzedGameIds().toMutableSet()
+        val completed = repository.loadAnalyzedGameIds(requiredConditions).toMutableSet()
         val attempted = mutableSetOf<String>()
         fun scan(games: List<ChessGame>) {
             for (game in games) {
                 if (targetReached()) return
                 if (game.id in completed || !attempted.add(game.id)) continue
+                val missing = requiredConditions - repository.testedConditions(game.id)
+                if (missing.isEmpty()) { completed.add(game.id); continue }
                 val player = PuzzleSources.playerFor(game, sources) ?: game.white
-                log("Analyzing ${game.white} vs ${game.black} (${game.id})…")
-                val analysis = analyzeGame(game, player)
+                log("Analyzing ${game.white} vs ${game.black} (${game.id}): ${missing.joinToString { it.name }}")
+                val analysis = try {
+                    analyzeGame(game, player, missing)
+                } catch (e: InvalidGamePgnException) {
+                    archivesComplete = false
+                    log("Cannot fully replay game ${game.id}: ${e.message}. Leaving its conditions pending.")
+                    continue
+                }
                 if (analysis.positions.isEmpty()) {
-                    log("Skipping game without analyzable positions.")
+                    archivesComplete = false
+                    log("Skipping game without analyzable positions; conditions remain pending.")
                     continue
                 }
                 val newPuzzles = analysis.puzzles.filter(Puzzle::isVerifiedPuzzle).distinctBy(Puzzle::id)
-                repository.save(analysis.copy(puzzles = newPuzzles))
-                completed.add(game.id)
-                verified += newPuzzles.size
+                val added = repository.save(analysis.copy(puzzles = newPuzzles))
+                if (repository.testedConditions(game.id).containsAll(requiredConditions)) completed.add(game.id)
+                else archivesComplete = false
+                verified += added
                 analyzed++
-                log("Saved ${newPuzzles.size} verified puzzles; ${progress()} total.")
+                log("Saved $added new verified puzzles; ${progress()} total.")
             }
         }
 
-        scan(cachedGames.sortedBy(ChessGame::id).shuffled(java.util.Random(seed)))
+        val savedPending = repository.loadPendingGames(requiredConditions).filter {
+            options.usernames == null || PuzzleSources.playerFor(it, sources) != null
+        }
+        scan((cachedGames + savedPending).distinctBy(ChessGame::id).sortedBy(ChessGame::id).shuffled(java.util.Random(seed)))
         for (sample in 0 until options.samples) {
             for (source in sources) {
                 if (targetReached()) return result()
@@ -151,19 +165,21 @@ fun main(args: Array<String>) {
         println("Building puzzle database (${if (config.postgres == null) "local H2" else "PostgreSQL"}).")
         val client = ChessComClient()
         StockfishEngine(config.stockfishPath).use { engine ->
-            val analyzer by lazy {
+            val configuredEngine by lazy {
                 val executable = StockfishProvisioner().ensureAvailable(
-                    configuredPath = config.stockfishPath,
-                    dataDirectory = config.dataDirectory,
-                    onProgress = ::println,
+                    configuredPath = config.stockfishPath, dataDirectory = config.dataDirectory, onProgress = ::println,
                 )
                 engine.configureExecutablePath(executable.toString())
-                PuzzleAnalyzer(engine, samplingSeed = config.samplingSeed, includeFoundMates = true)
+                engine
             }
+            // Only provision Stockfish if an untested engine-dependent condition actually needs it.
+            val analyzer = PuzzleAnalyzer(object : AnalysisEngine {
+                override fun analyze(fen: String, depth: Int) = configuredEngine.analyze(fen, depth)
+            }, samplingSeed = config.samplingSeed, includeFoundMates = true, onProgress = ::println)
             val result = PuzzleDatabaseBuilder(
                 repository,
                 fetchGames = { source, seed -> client.fetchGameBatches(source, config.archivesToImport, seed) },
-                analyzeGame = { game, player -> analyzer.analyzeBothPlayers(game, player) },
+                analyzeGame = { game, player, missing -> analyzer.analyzeBothPlayers(game, player, missing) },
                 log = ::println,
             ).build(options, sources, cachedGames, config.samplingSeed)
             println("Finished: ${result.verified} verified puzzles, ${result.analyzed} newly analyzed games.")

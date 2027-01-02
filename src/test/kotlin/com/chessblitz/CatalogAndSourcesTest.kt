@@ -40,7 +40,8 @@ class CatalogAndSourcesTest {
         repo.save(result)
         assertEquals(result.puzzles, repo.loadPuzzles())
         assertEquals(result.puzzles, repo.loadPuzzles(1, listOf("Alice")))
-        assertTrue(result.game.id in repo.loadAnalyzedGameIds())
+        assertTrue(repo.containsGame(result.game.id))
+        kotlin.test.assertFalse(result.game.id in repo.loadAnalyzedGameIds()) // Single-player scan is not complete.
     }
 
     @Test fun `postgres configuration blocks accidental remote writes`() {
@@ -64,7 +65,8 @@ class CatalogAndSourcesTest {
             repo.save(result)
             repo.save(result)
             assertEquals(result.puzzles.single(), repo.loadPuzzles(preferredUsernames = listOf("Alice")).single { it.gameId == result.game.id })
-            assertTrue(result.game.id in repo.loadAnalyzedGameIds())
+            assertTrue(repo.containsGame(result.game.id))
+        kotlin.test.assertFalse(result.game.id in repo.loadAnalyzedGameIds()) // Single-player scan is not complete.
             assertEquals(1, repo.countPuzzles(result.game.id))
         } finally {
             pg.connect().use { connection ->

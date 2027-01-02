@@ -15,6 +15,15 @@ public final class PgnReplay {
     private PgnReplay() {}
 
     public static List<Position> positions(String pgn) {
+        return positions(pgn, false);
+    }
+
+    /** A condition is only complete when every move in the stored PGN was replayed. */
+    public static List<Position> positionsStrict(String pgn) {
+        return positions(pgn, true);
+    }
+
+    private static List<Position> positions(String pgn, boolean strict) {
         Matcher fenMatcher = FEN_TAG.matcher(pgn);
         ChessPosition board = fenMatcher.find()
                 ? ChessPosition.fromFen(fenMatcher.group(1))
@@ -23,14 +32,20 @@ public final class PgnReplay {
         int ply = 0;
         for (String token : movetext(pgn)) {
             String move = decodeSan(board, token);
-            if (move == null) continue;
+            if (move == null) {
+                if (strict) throw new IllegalArgumentException("Cannot replay PGN token " + token + " at ply " + (ply + 1));
+                continue;
+            }
             positions.add(new Position(
                     ply,
                     board.fen(),
                     board.sideToMove().equals("WHITE") ? "white" : "black",
                     move
             ));
-            if (!board.play(move)) break;
+            if (!board.play(move)) {
+                if (strict) throw new IllegalArgumentException("Illegal PGN move " + token);
+                break;
+            }
             ply++;
         }
         return List.copyOf(positions);

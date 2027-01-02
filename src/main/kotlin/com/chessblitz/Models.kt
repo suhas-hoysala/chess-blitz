@@ -43,12 +43,13 @@ data class Puzzle(
     @get:JsonIgnore
     val goodMoves: List<String> by lazy {
         if (kind == PuzzleKind.AVOID_MATE) DefensePuzzleVerifier.safeMoves(fen, originalMove)
+        else if (PuzzleCondition.forKind(kind) != null) TacticalPuzzleVerifier.goodMoves(fen, kind, originalMove)
         else listOf(solutionUci)
     }
 
     @get:JsonIgnore
     val verified: Boolean by lazy {
-        if (kind == PuzzleKind.AVOID_MATE) {
+        if (kind == PuzzleKind.AVOID_MATE || PuzzleCondition.forKind(kind) != null) {
             mateIn == null && solutionLine == listOf(solutionUci) && goodMoves.any { it.equals(solutionUci, true) }
         } else isVerifiedMatePuzzle()
     }
@@ -75,6 +76,13 @@ enum class PuzzleKind(val label: String) {
     FOUND_MATE("Found forced mate"),
     AVOID_MATE("Prevent mate"),
     AVOID_STALEMATE("Avoid stalemate"),
+    FORK("Fork"),
+    PIN("Pin"),
+    SKEWER("Skewer"),
+    DISCOVERED_ATTACK("Discovered attack"),
+    DISCOVERED_CHECK("Discovered check"),
+    DOUBLE_CHECK("Double check"),
+    FORCED_DRAW("Force a draw"),
 }
 
 data class PersistentState(
@@ -133,6 +141,7 @@ data class GameAnalysisResult(
     val username: String,
     val positions: List<PositionAnalysisRecord>,
     val puzzles: List<Puzzle>,
+    val testedConditions: Set<PuzzleCondition> = emptySet(),
 )
 
 data class CloudSnapshot(
