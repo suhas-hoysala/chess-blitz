@@ -16,6 +16,7 @@ class AppConfigTest {
         )
 
         assertNull(config.archivesToImport)
+        assertEquals(90L, config.stockfishTimeoutSeconds)
     }
 
     @Test
@@ -26,6 +27,7 @@ class AppConfigTest {
             envFile,
             """
                 # comment
+                STOCKFISH_TIMEOUT_SECONDS=120
                 STOCKFISH_PATH='/custom/stockfish'
                 ARCHIVES_TO_IMPORT=2
                 GAME_SAMPLE_SEED=41
@@ -39,6 +41,9 @@ class AppConfigTest {
         )
 
         assertEquals("/custom/stockfish", config.stockfishPath)
+        assertEquals(120L, config.stockfishTimeoutSeconds)
+        assertEquals(180L, AppConfig.load(envFile, mapOf("STOCKFISH_TIMEOUT_SECONDS" to "180")).stockfishTimeoutSeconds)
+        kotlin.test.assertFails { AppConfig.load(envFile, mapOf("STOCKFISH_TIMEOUT_SECONDS" to "0")) }
         assertEquals(2, config.archivesToImport)
         assertEquals(41L, config.samplingSeed)
         assertEquals(33, config.puzzleTargetCount)

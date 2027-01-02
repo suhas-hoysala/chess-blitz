@@ -1,6 +1,7 @@
 package com.chessblitz
 
 import java.io.BufferedWriter
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.nio.file.Files
 import java.nio.file.Path
@@ -12,12 +13,47 @@ interface AnalysisEngine {
     fun analyze(fen: String, depth: Int = 10): EngineResult
 }
 
-class StockfishEngine(configuredPath: String? = null) : AnalysisEngine, AutoCloseable {
+/** A search failed even after restarting the process. The game must remain pending. */
+class StockfishSearchException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
+class StockfishEngine(
+    configuredPath: String? = null,
+    private val searchTimeout: Duration = Duration.ofSeconds(90),
+    private val onDiagnostic: (String) -> Unit = {},
+) : AnalysisEngine, AutoCloseable {
+    init {
+        require(!searchTimeout.isZero && !searchTimeout.isNegative) { "Stockfish timeout must be positive." }
+    }
+
     @Volatile
     private var configuredPath: String? = configuredPath
-    private var process: Process? = null
-    private var writer: BufferedWriter? = null
-    private val output = LinkedBlockingQueue<String>()
+    private var session: Session? = null
+
+    // Every process owns its queue and reader. A dying process can never deliver a
+    // late bestmove into the newly started engine's search.
+    private sealed interface Event {
+        data class Line(val text: String) : Event
+        data class End(val reason: String) : Event
+    }
+
+    private class Session(val process: Process) {
+        val writer = BufferedWriter(OutputStreamWriter(process.outputStream))
+        val output = LinkedBlockingQueue<Event>()
+        val recent = ArrayDeque<String>()
+
+        fun record(line: String) {
+            recent.addLast(line.take(1000))
+            while (recent.size > 12) recent.removeFirst()
+        }
+
+        fun tail() = recent.joinToString("\n").ifBlank { "(no engine output)" }
+
+        fun send(command: String) {
+            writer.write(command)
+            writer.newLine()
+            writer.flush()
+        }
+    }
 
     fun configureExecutablePath(path: String) {
         val executable = Path.of(path).toAbsolutePath().normalize()
@@ -29,75 +65,141 @@ class StockfishEngine(configuredPath: String? = null) : AnalysisEngine, AutoClos
 
     @Synchronized
     override fun analyze(fen: String, depth: Int): EngineResult {
-        ensureStarted()
-        output.clear()
-        send("position fen $fen")
-        send("go depth ${depth.coerceIn(1, 24)}")
+        val requestedDepth = depth.coerceIn(1, 24)
+        var firstFailure: StockfishSearchException? = null
+        repeat(2) { attempt ->
+            // Retry at the original requested depth, with a longer budget. Do not
+            // quietly substitute a lower-depth result and mark conditions tested.
+            val timeout = if (attempt == 0) searchTimeout else searchTimeout.multipliedBy(2)
+            val active = ensureStarted() // startup/config errors remain fatal and actionable
+            try {
+                return search(active, fen, requestedDepth, timeout)
+            } catch (e: InterruptedException) {
+                discard(active)
+                Thread.currentThread().interrupt()
+                throw e
+            } catch (e: StockfishSearchException) {
+                discard(active)
+                if (attempt == 0) {
+                    firstFailure = e
+                    onDiagnostic("Stockfish search failed; engine stopped. Retrying at depth $requestedDepth with a ${timeout.multipliedBy(2).toMillis() / 1000.0}s budget.\n${e.message}")
+                } else {
+                    e.addSuppressed(firstFailure!!)
+                    throw e
+                }
+            }
+        }
+        error("Unreachable")
+    }
 
+    private fun search(active: Session, fen: String, depth: Int, timeout: Duration): EngineResult {
+        active.recent.clear()
+        val start = System.nanoTime()
+        val deadline = start + timeout.toNanos()
         var mateIn: Int? = null
         var centipawns: Int? = null
         var pv: List<String> = emptyList()
-        val deadline = System.nanoTime() + Duration.ofSeconds(45).toNanos()
-        while (System.nanoTime() < deadline) {
-            val line = output.poll(250, TimeUnit.MILLISECONDS) ?: continue
-            if (line.startsWith("info ")) {
-                val tokens = line.split(Regex("\\s+"))
-                val scoreIndex = tokens.indexOf("score")
-                if (scoreIndex >= 0 && scoreIndex + 2 < tokens.size) {
-                    when (tokens[scoreIndex + 1]) {
-                        "mate" -> mateIn = tokens[scoreIndex + 2].toIntOrNull()
-                        "cp" -> centipawns = tokens[scoreIndex + 2].toIntOrNull()
+        fun failure(reason: String, cause: Throwable? = null) = StockfishSearchException(
+            "Stockfish $reason (depth $depth, budget ${timeout.toMillis() / 1000.0}s).\nFEN: $fen\nRecent UCI output:\n${active.tail()}", cause,
+        )
+        try {
+            active.send("position fen $fen")
+            active.send("go depth $depth")
+            while (true) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) throw failure("analysis timed out")
+                when (val event = active.output.poll(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(250)), TimeUnit.NANOSECONDS)) {
+                    null -> if (!active.process.isAlive) throw failure("exited during analysis (exit ${active.process.exitValue()})")
+                    is Event.End -> throw failure(event.reason)
+                    is Event.Line -> {
+                        val line = event.text
+                        active.record(line)
+                        if (line.startsWith("info ")) {
+                            val tokens = line.split(Regex("\\s+"))
+                            val scoreIndex = tokens.indexOf("score")
+                            if (scoreIndex >= 0 && scoreIndex + 2 < tokens.size) {
+                                when (tokens[scoreIndex + 1]) {
+                                    "mate" -> { mateIn = tokens[scoreIndex + 2].toIntOrNull(); centipawns = null }
+                                    "cp" -> { centipawns = tokens[scoreIndex + 2].toIntOrNull(); mateIn = null }
+                                }
+                                val pvIndex = tokens.indexOf("pv")
+                                pv = if (pvIndex >= 0 && pvIndex < tokens.lastIndex) tokens.drop(pvIndex + 1) else emptyList()
+                            }
+                        }
+                        if (line.startsWith("bestmove ")) {
+                            val bestMove = line.split(Regex("\\s+")).getOrNull(1)
+                                ?.takeIf { it != "(none)" && it != "0000" }
+                                ?: throw failure("found no legal move for this position")
+                            if (mateIn == null && centipawns == null) throw failure("returned a best move without an evaluation")
+                            return EngineResult(bestMove, mateIn, centipawns, pv)
+                        }
                     }
-                    val pvIndex = tokens.indexOf("pv")
-                    if (pvIndex >= 0 && pvIndex < tokens.lastIndex) pv = tokens.drop(pvIndex + 1)
                 }
             }
-            if (line.startsWith("bestmove ")) {
-                val bestMove = line.split(Regex("\\s+")).getOrNull(1)
-                    ?.takeIf { it != "(none)" }
-                    ?: throw IllegalStateException("Stockfish found no legal move for this position.")
-                return EngineResult(bestMove, mateIn, centipawns, pv)
-            }
+        } catch (e: IOException) {
+            throw failure("I/O failed: ${e.message}", e)
         }
-        throw IllegalStateException("Stockfish analysis timed out after 45 seconds.")
     }
 
     @Synchronized
     override fun close() {
-        process?.let {
-            runCatching { send("quit") }
-            it.destroy()
-            if (!it.waitFor(2, TimeUnit.SECONDS)) it.destroyForcibly()
-        }
-        process = null
-        writer = null
-        output.clear()
+        session?.let(::discard)
     }
 
-    private fun ensureStarted() {
-        if (process?.isAlive == true) return
+    private fun discard(active: Session) {
+        if (session === active) session = null
+        // Stop even if the engine is wedged, rather than waiting for bestmove or
+        // reusing it. Never wait for a blocked stdin write during cleanup.
+        active.process.destroy()
+        try {
+            if (!active.process.waitFor(1, TimeUnit.SECONDS)) {
+                active.process.destroyForcibly()
+                active.process.waitFor(1, TimeUnit.SECONDS)
+            }
+        } catch (e: InterruptedException) {
+            active.process.destroyForcibly()
+            Thread.currentThread().interrupt()
+        }
+        runCatching { active.writer.close() }
+    }
+
+    private fun ensureStarted(): Session {
+        session?.takeIf { it.process.isAlive }?.let { return it }
+        session?.let(::discard)
         val executable = resolveExecutable()
         val launched = try {
-            ProcessBuilder(processCommand(executable))
-                .redirectErrorStream(true)
-                .start()
+            ProcessBuilder(processCommand(executable)).redirectErrorStream(true).start()
         } catch (e: Exception) {
             throw IllegalStateException("Could not start Stockfish at '$executable': ${e.message}", e)
         }
-        process = launched
-        writer = BufferedWriter(OutputStreamWriter(launched.outputStream))
+        val active = Session(launched)
+        session = active
         Thread({
-            launched.inputStream.bufferedReader().useLines { lines -> lines.forEach(output::offer) }
-        }, "stockfish-output").apply {
-            isDaemon = true
-            start()
+            try {
+                launched.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { active.output.offer(Event.Line(it)) }
+                }
+                active.output.offer(Event.End("closed its output (engine exited)"))
+            } catch (e: IOException) {
+                active.output.offer(Event.End("output reader failed: ${e.message}"))
+            }
+        }, "stockfish-output").apply { isDaemon = true; start() }
+        try {
+            active.send("uci")
+            await(active, "uciok")
+            active.send("setoption name Threads value 1")
+            active.send("setoption name Hash value 32")
+            active.send("isready")
+            await(active, "readyok")
+            return active
+        } catch (e: InterruptedException) {
+            discard(active)
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (e: Exception) {
+            discard(active)
+            throw IllegalStateException("Stockfish initialization failed at '$executable': ${e.message}\nRecent UCI output:\n${active.tail()}", e)
         }
-        send("uci")
-        await("uciok", 10)
-        send("setoption name Threads value 1")
-        send("setoption name Hash value 32")
-        send("isready")
-        await("readyok", 10)
     }
 
     private fun resolveExecutable(): Path {
@@ -108,9 +210,8 @@ class StockfishEngine(configuredPath: String? = null) : AnalysisEngine, AutoClos
             }
             return configured
         }
-        val path = System.getenv("PATH").orEmpty().split(System.getenv("PATH_SEPARATOR") ?: java.io.File.pathSeparator)
-        val executable = path.asSequence()
-            .map { Path.of(it).resolve("stockfish") }
+        val executable = System.getenv("PATH").orEmpty().split(java.io.File.pathSeparator)
+            .asSequence().map { Path.of(it).resolve("stockfish") }
             .firstOrNull { Files.isRegularFile(it) && Files.isExecutable(it) }
         return executable ?: throw IllegalStateException(
             "Stockfish is not configured. Install Stockfish and set STOCKFISH_PATH in .env.",
@@ -122,25 +223,22 @@ class StockfishEngine(configuredPath: String? = null) : AnalysisEngine, AutoClos
         val isWindows = System.getProperty("os.name").lowercase().contains("win")
         return if (!isWindows && Files.isExecutable(nice)) {
             listOf(nice.toString(), "-n", "10", executable.toString())
-        } else {
-            listOf(executable.toString())
-        }
+        } else listOf(executable.toString())
     }
 
-    private fun send(command: String) {
-        val outputWriter = writer ?: throw IllegalStateException("Stockfish process is not running.")
-        outputWriter.write(command)
-        outputWriter.newLine()
-        outputWriter.flush()
-    }
-
-    private fun await(expected: String, seconds: Long) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
-        while (System.nanoTime() < deadline) {
-            val line = output.poll(250, TimeUnit.MILLISECONDS)
-            if (line == expected) return
-            if (process?.isAlive != true) throw IllegalStateException("Stockfish exited during initialization.")
+    private fun await(active: Session, expected: String) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (true) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) error("Stockfish did not respond with $expected.")
+            when (val event = active.output.poll(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(250)), TimeUnit.NANOSECONDS)) {
+                null -> if (!active.process.isAlive) error("Stockfish exited during initialization (exit ${active.process.exitValue()}).")
+                is Event.End -> error(event.reason)
+                is Event.Line -> {
+                    active.record(event.text)
+                    if (event.text == expected) return
+                }
+            }
         }
-        throw IllegalStateException("Stockfish did not respond with $expected.")
     }
 }
