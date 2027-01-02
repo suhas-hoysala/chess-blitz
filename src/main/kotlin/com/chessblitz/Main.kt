@@ -127,16 +127,11 @@ private class ChessBlitzWindow(
     private val contextLabel = WrappedText("Game details appear here after an attempt.")
     private val seedField = JTextField(20)
     private val openGameButton = ChessButton("Open original game").apply { isVisible = false; alignmentX = 0f }
-    private val defenseButtons = DefenseMoveButtons { move ->
-        val snapshot = puzzleRound.snapshot()
-        val puzzle = snapshot.puzzle ?: return@DefenseMoveButtons
-        if (puzzle.kind != PuzzleKind.AVOID_MATE || move !in puzzle.goodMoves) return@DefenseMoveButtons
-        when {
-            snapshot.status == RoundStatus.ACTIVE && snapshot.hintStage == PuzzleHintStage.MOVE -> submitMove(move)
-            snapshot.status in setOf(RoundStatus.SOLVED, RoundStatus.FAILED) ->
-                reviewControls.showSolution(puzzle, solved = true, defensiveMove = move)
-            else -> Unit
-        }
+    private var showingBlunder = false
+    private val showCheckmateButton = ChessButton("Show forced checkmate").apply {
+        isVisible = false
+        alignmentX = 0f
+        addActionListener { toggleDefenseReview() }
     }
     private val hintButton = ChessButton("Hint", primary = false)
     private val roundButton = ChessButton("Start round", primary = true)
@@ -161,6 +156,7 @@ private class ChessBlitzWindow(
             override fun windowClosed(event: WindowEvent) {
                 roundTimer.stop()
                 maintenanceTimer.stop()
+                reviewControls.clear()
                 soundEffects.close()
                 engine.close()
             }
@@ -569,7 +565,7 @@ private class ChessBlitzWindow(
                 add(javax.swing.Box.createVerticalStrut(12))
                 add(contextLabel)
                 add(javax.swing.Box.createVerticalStrut(12))
-                add(defenseButtons)
+                add(showCheckmateButton)
                 add(javax.swing.Box.createVerticalStrut(12))
                 add(openGameButton)
             }
@@ -815,6 +811,7 @@ private class ChessBlitzWindow(
             puzzleTitle.text = "No puzzles yet"
             setPuzzleStatus("Public games are being collected and analyzed automatically.")
             contextLabel.text = "Public archive games are collected in the background. You may set preferred players in Settings."
+            resetDefenseReview()
             reviewControls.clear()
             boardPanel.setPosition(ChessPosition.initial().fen(), false, false) {}
             timerBar.value = 0
@@ -858,7 +855,7 @@ private class ChessBlitzWindow(
         val intro = if (tagged) "${white.orEmpty()} vs ${black.orEmpty()}\nFrom a preferred player's game.\n\n" else ""
         contextLabel.text = intro + "Original game details appear after your attempt."
         contextLabel.caretPosition = 0
-        defenseButtons.clear()
+        resetDefenseReview()
         openGameButton.isVisible = false
         reviewControls.clear()
         boardPanel.setPosition(puzzle.fen, board.sideToMove() == "BLACK", true, ::submitMove)
@@ -883,8 +880,7 @@ private class ChessBlitzWindow(
             PuzzleHintStage.NONE -> Unit
             PuzzleHintStage.PIECE -> setPuzzleStatus("Hint: the highlighted piece is part of this move.")
             PuzzleHintStage.MOVE -> if (puzzle.kind == PuzzleKind.AVOID_MATE) {
-                setPuzzleStatus("Hint: choose any of the safe moves below, or play one on the board.")
-                defenseButtons.showMoves(puzzle.goodMoves, preview = false)
+                setPuzzleStatus("Hint: ${snapshot.expectedMove ?: puzzle.solutionUci} is one safe defense.")
             } else setPuzzleStatus("Hint: play ${snapshot.expectedMove ?: puzzle.solutionUci}.")
         }
         hintButton.text = when (snapshot.hintStage) {
@@ -991,7 +987,8 @@ private class ChessBlitzWindow(
             reviewControls.showSolution(puzzle, solved = snapshot.status == RoundStatus.SOLVED,
                 defensiveMove = if (snapshot.status == RoundStatus.SOLVED) snapshot.lastMove else null)
             revealContext(puzzle)
-            if (puzzle.kind == PuzzleKind.AVOID_MATE) defenseButtons.showMoves(puzzle.goodMoves)
+            resetDefenseReview()
+            showCheckmateButton.isVisible = puzzle.kind == PuzzleKind.AVOID_MATE
             openGameButton.isVisible = true
         }
         updateTimerDisplay(snapshot)
@@ -1002,12 +999,37 @@ private class ChessBlitzWindow(
         roundButton.isEnabled = true
     }
 
+    private fun resetDefenseReview() {
+        showingBlunder = false
+        showCheckmateButton.text = "Show forced checkmate"
+        showCheckmateButton.isVisible = false
+    }
+
+    private fun toggleDefenseReview() {
+        val snapshot = puzzleRound.snapshot()
+        val puzzle = snapshot.puzzle ?: return
+        if (puzzle.kind != PuzzleKind.AVOID_MATE ||
+            snapshot.status !in setOf(RoundStatus.SOLVED, RoundStatus.FAILED)) return
+        val solved = snapshot.status == RoundStatus.SOLVED
+        if (showingBlunder) {
+            reviewControls.showSolution(puzzle, solved = true,
+                defensiveMove = if (solved) snapshot.lastMove else null)
+            showingBlunder = false
+            showCheckmateButton.text = "Show forced checkmate"
+        } else if (reviewControls.showBlunder(puzzle)) {
+            showingBlunder = true
+            showCheckmateButton.text = if (solved) "Show my defense" else "Show suggested defense"
+        } else {
+            setPuzzleStatus("No verified mating reply is available for the recorded move.")
+        }
+    }
+
     private fun showRoundComplete(snapshot: RoundSnapshot) {
         roundTimer.stop()
         puzzleTitle.text = "Round complete"
         setPuzzleStatus("You finished all ${snapshot.total} puzzles.")
         contextLabel.text = "Start another round to replay your saved puzzles."
-        defenseButtons.clear()
+        resetDefenseReview()
         openGameButton.isVisible = false
         boardPanel.setInputEnabled(false)
         timerBar.value = 0
@@ -1036,7 +1058,7 @@ private class ChessBlitzWindow(
             appendLine("Opponent: ${puzzle.opponent}")
             puzzle.originalMove?.let { appendLine("Original move: $it") }
             if (puzzle.kind == PuzzleKind.AVOID_MATE) {
-                append("Any of the safe moves below prevents an immediate mating reply.")
+                append("Show the forced checkmate to review the original blunder and the opponent's mating reply.")
             } else {
                 append("Solution: ${puzzle.solutionLine.joinToString(" ")}")
             }
