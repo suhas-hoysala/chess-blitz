@@ -111,8 +111,7 @@ private class ChessBlitzWindow(
     )
     private val progressLog = AnalysisProgressLog()
     private val progressArea = JTextArea()
-    private val catalogCount = JLabel()
-    private val catalogProgress = JProgressBar(0, PuzzleReadiness.MINIMUM_PUZZLES)
+    private val readinessLabel = JLabel()
     private val startButton = ChessButton("Play", primary = true)
 
     private val boardPanel = ChessBoardPanel()
@@ -179,13 +178,9 @@ private class ChessBlitzWindow(
     private fun refreshReadiness() {
         val count = eligiblePuzzles().size
         val minimum = requiredPuzzles()
-        catalogCount.text = if (state.excludedPuzzleTypes.isEmpty()) "$count verified puzzles"
-            else "$count matching puzzles · ${PuzzleReadiness.verifiedCount(state.puzzles)} total"
-        catalogProgress.maximum = minimum
-        catalogProgress.value = count.coerceAtMost(minimum)
-        catalogProgress.string = if (count >= minimum) "Ready to play"
+        readinessLabel.text = if (count >= minimum) "Ready to play"
             else if (state.excludedPuzzleTypes.isNotEmpty()) "No matching puzzles — change filters"
-            else "$count / $minimum ready"
+            else "Preparing puzzles…"
         startButton.isEnabled = count >= minimum ||
             puzzleRound.snapshot().status in setOf(RoundStatus.ACTIVE, RoundStatus.SOLVED, RoundStatus.FAILED)
         if (puzzleRound.snapshot().status in setOf(RoundStatus.IDLE, RoundStatus.EMPTY, RoundStatus.COMPLETE)) {
@@ -238,7 +233,8 @@ private class ChessBlitzWindow(
                     this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(puzzles = (incoming + this@ChessBlitzWindow.state.puzzles).distinctBy(Puzzle::id))
                     persist()
                     refreshReadiness()
-                    statusLabel.text = "Online catalog refreshed: ${incoming.size} verified puzzles."
+                    statusLabel.text = "Online puzzle catalog refreshed."
+                    logProgress("Online catalog refreshed: ${incoming.size} verified puzzles.")
                 } catch (_: Exception) {
                     statusLabel.text = "Online catalog unavailable; using cached puzzles."
                 }
@@ -266,19 +262,19 @@ private class ChessBlitzWindow(
             register(MenuScreen.HOME, mainMenu())
             register(MenuScreen.PLAY, screenWithBack("Play", roundScreen()))
             register(MenuScreen.SETTINGS, screenWithBack("Settings", settingsScreen()))
-            register(MenuScreen.ACTIVITY, screenWithBack("Background activity", activityScreen()))
+            register(MenuScreen.LOGS, screenWithBack("Logs", activityScreen(), backTo = MenuScreen.SETTINGS))
             showScreen(MenuScreen.HOME)
         }
         return navigation
     }
 
-    private fun screenWithBack(title: String, content: JPanel): JPanel = JPanel(BorderLayout(0, 0)).apply {
+    private fun screenWithBack(title: String, content: JPanel, backTo: MenuScreen = MenuScreen.HOME): JPanel = JPanel(BorderLayout(0, 0)).apply {
         background = BG
         add(JPanel(BorderLayout(14, 0)).apply {
             background = BG
             border = BorderFactory.createEmptyBorder(0, 18, 0, 18)
-            add(ChessButton("← Main menu").apply {
-                addActionListener { navigation.showScreen(MenuScreen.HOME) }
+            add(ChessButton(if (backTo == MenuScreen.SETTINGS) "← Settings" else "← Main menu").apply {
+                addActionListener { navigation.showScreen(backTo) }
             }, BorderLayout.WEST)
             add(JLabel(title).apply { foreground = TEXT; font = Font("Dialog", Font.BOLD, 18) }, BorderLayout.CENTER)
         }, BorderLayout.NORTH)
@@ -413,6 +409,13 @@ private class ChessBlitzWindow(
             add(javax.swing.Box.createVerticalStrut(12))
             add(soundToggle.apply { alignmentX = 0.5f })
         }
+        panel.add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 0, 0)).apply {
+            background = BG
+            add(ChessButton("Logs").apply {
+                toolTipText = "View background import and analysis activity"
+                addActionListener { navigation.showScreen(MenuScreen.LOGS) }
+            })
+        }, BorderLayout.NORTH)
         panel.add(JScrollPane(cards).apply {
             border = null
             viewport.background = BG
@@ -430,20 +433,16 @@ private class ChessBlitzWindow(
             background = PANEL
             border = BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(EDGE),
                 BorderFactory.createEmptyBorder(32, 36, 36, 36))
-            preferredSize = Dimension(480, 420)
+            preferredSize = Dimension(480, 315)
             val summary = JPanel(BorderLayout(0, 12)).apply {
                 background = PANEL
                 add(JLabel("Train your tactics").apply {
                     foreground = TEXT; font = Font("Dialog", Font.BOLD, 28)
                 }, BorderLayout.NORTH)
-                add(catalogCount.apply { foreground = MUTED; font = Font("Dialog", Font.BOLD, 15) }, BorderLayout.CENTER)
-                add(catalogProgress.apply {
-                    isStringPainted = true; foreground = ACCENT; background = BG
-                    preferredSize = Dimension(320, 20)
-                }, BorderLayout.SOUTH)
+                add(readinessLabel.apply { foreground = MUTED; font = Font("Dialog", Font.BOLD, 15) }, BorderLayout.CENTER)
             }
             add(summary, BorderLayout.NORTH)
-            val buttons = JPanel(java.awt.GridLayout(3, 1, 0, 12)).apply {
+            val buttons = JPanel(java.awt.GridLayout(2, 1, 0, 12)).apply {
                 background = PANEL
                 startButton.font = Font("Dialog", Font.BOLD, 17)
                 startButton.addActionListener { beginRound() }
@@ -451,10 +450,6 @@ private class ChessBlitzWindow(
                 add(ChessButton("Settings").apply {
                     font = Font("Dialog", Font.BOLD, 17)
                     addActionListener { navigation.showScreen(MenuScreen.SETTINGS) }
-                })
-                add(ChessButton("Background activity").apply {
-                    font = Font("Dialog", Font.BOLD, 17)
-                    addActionListener { navigation.showScreen(MenuScreen.ACTIVITY) }
                 })
             }
             add(buttons, BorderLayout.CENTER)
@@ -771,7 +766,7 @@ private class ChessBlitzWindow(
                         return
                     }
                     val count = PuzzleReadiness.verifiedCount(this@ChessBlitzWindow.state.puzzles)
-                    statusLabel.text = "Analysis complete; $count verified tactical puzzles saved from ${this@ChessBlitzWindow.state.analyzedGameIds.size} games."
+                    statusLabel.text = "Game analysis complete. View Settings → Logs for details."
                     logProgress("Finished ${game.white} vs ${game.black}: ${analysis.positions.size} positions checked; ${analysis.puzzles.size} tactical puzzles verified; $count / ${PuzzleReadiness.MINIMUM_PUZZLES} ready.")
                     logProgress("Background analysis remains active during puzzle play; scanning continues across unanalyzed games.")
                     refreshReadiness()
@@ -984,9 +979,10 @@ private class ChessBlitzWindow(
             // click handler, then open the independent, read-only solution replay.
             boardPanel.setPosition(snapshot.currentFen ?: puzzle.fen, playerSide == "Black", false) {}
             boardPanel.setLastMove(snapshot.lastMove)
-            reviewControls.showSolution(puzzle, solved = snapshot.status == RoundStatus.SOLVED,
-                defensiveMove = if (snapshot.status == RoundStatus.SOLVED) snapshot.lastMove else null)
-            revealContext(puzzle)
+            val solved = snapshot.status == RoundStatus.SOLVED
+            reviewControls.showSolution(puzzle, solved = solved,
+                playedLine = if (solved) snapshot.playedLine else emptyList())
+            revealContext(puzzle, if (solved) snapshot.playedLine else emptyList())
             resetDefenseReview()
             showCheckmateButton.isVisible = puzzle.kind == PuzzleKind.AVOID_MATE
             openGameButton.isVisible = true
@@ -1043,7 +1039,7 @@ private class ChessBlitzWindow(
         refreshReadiness()
     }
 
-    private fun revealContext(puzzle: Puzzle) {
+    private fun revealContext(puzzle: Puzzle, playedLine: List<String>) {
         val playerSide = puzzle.sideToPlay
         val day = Instant.ofEpochSecond(puzzle.playedAt)
             .atZone(ZoneId.systemDefault())
@@ -1060,7 +1056,8 @@ private class ChessBlitzWindow(
             if (puzzle.kind == PuzzleKind.AVOID_MATE) {
                 append("Show the forced checkmate to review the original blunder and the opponent's mating reply.")
             } else {
-                append("Solution: ${puzzle.solutionLine.joinToString(" ")}")
+                append(if (playedLine.isEmpty()) "Solution: ${puzzle.solutionLine.joinToString(" ")}"
+                    else "Your solution: ${playedLine.joinToString(" ")}")
             }
         }
         contextLabel.caretPosition = 0

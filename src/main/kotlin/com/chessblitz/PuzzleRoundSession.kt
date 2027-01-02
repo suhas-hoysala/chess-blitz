@@ -25,6 +25,7 @@ data class RoundSnapshot(
     val currentFen: String? = null,
     val expectedMove: String? = null,
     val lastMove: String? = null,
+    val playedLine: List<String> = emptyList(),
 )
 
 enum class PuzzleHintStage {
@@ -77,5 +78,6 @@ class PuzzleRoundSession(
         currentFen = currentFen(),
         expectedMove = expectedMove(),
         lastMove = lastMove(),
+        playedLine = playedLine(),
     )
 }

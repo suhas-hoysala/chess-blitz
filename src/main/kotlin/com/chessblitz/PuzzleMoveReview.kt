@@ -10,10 +10,14 @@ internal data class ReviewPosition(val fen: String, val lastMove: String? = null
 
 /** Read-only replay, independent of the round controller and its clock. */
 internal class PuzzleMoveReview private constructor(fen: String, moves: List<String>, atEnd: Boolean) {
-    constructor(puzzle: Puzzle, atEnd: Boolean, defensiveMove: String? = null) : this(
+    constructor(puzzle: Puzzle, atEnd: Boolean, defensiveMove: String? = null, playedLine: List<String> = emptyList()) : this(
         puzzle.fen,
-        if (puzzle.kind == PuzzleKind.AVOID_MATE && defensiveMove != null &&
-            puzzle.goodMoves.any { it.equals(defensiveMove, true) }) listOf(defensiveMove) else puzzle.solutionLine,
+        when {
+            atEnd && playedLine.isNotEmpty() -> playedLine
+            puzzle.kind == PuzzleKind.AVOID_MATE && defensiveMove != null &&
+                puzzle.goodMoves.any { it.equals(defensiveMove, true) } -> listOf(defensiveMove)
+            else -> puzzle.solutionLine
+        },
         atEnd,
     )
 
@@ -72,10 +76,10 @@ internal class PuzzleReviewControls(
         clear()
     }
 
-    fun showSolution(puzzle: Puzzle, solved: Boolean, defensiveMove: String? = null) {
+    fun showSolution(puzzle: Puzzle, solved: Boolean, defensiveMove: String? = null, playedLine: List<String> = emptyList()) {
         stopReplay()
         showingBlunder = false
-        review = PuzzleMoveReview(puzzle, atEnd = solved, defensiveMove = defensiveMove)
+        review = PuzzleMoveReview(puzzle, atEnd = solved, defensiveMove = defensiveMove, playedLine = playedLine)
         render()
     }
 

@@ -1,5 +1,6 @@
 package com.chessblitz.domain;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.LongSupplier;
@@ -36,7 +37,8 @@ public final class PuzzleRoundController {
             boolean outOfTime,
             String currentFen,
             String expectedMove,
-            String lastMove
+            String lastMove,
+            List<String> playedLine
     ) {}
 
     private final LongSupplier nowNanos;
@@ -49,7 +51,9 @@ public final class PuzzleRoundController {
     private boolean outOfTime;
     private ChessPosition currentPosition;
     private String playerSide;
-    private int moveIndex;
+    private final List<String> playedLine = new ArrayList<>();
+    private int remainingMateMoves;
+    private String mateHint;
     private String lastPlayedMove;
 
     public PuzzleRoundController(int perMoveSeconds) {
@@ -76,6 +80,10 @@ public final class PuzzleRoundController {
         if (puzzles.isEmpty()) {
             status = Status.EMPTY;
             deadlineNanos = 0;
+            currentPosition = null;
+            playedLine.clear();
+            mateHint = null;
+            lastPlayedMove = null;
         } else {
             startCurrentPuzzle();
         }
@@ -88,29 +96,38 @@ public final class PuzzleRoundController {
 
         PuzzleSpec puzzle = puzzles.get(index);
         ChessPosition board = currentPosition != null ? currentPosition : ChessPosition.fromFen(puzzle.fen());
-        String expected = expectedMove(puzzle);
-        if (expected == null) return snapshot(true, false);
         boolean legal = board.legalMoves().stream().anyMatch(move -> sameMove(move.uci(), uci));
         if (!legal) return snapshot(false, null);
 
-        boolean correct = puzzle.kind().equals("AVOID_MATE")
-                ? puzzle.acceptedMoves().stream().anyMatch(move -> sameMove(move, uci))
-                : sameMove(uci, expected);
+        boolean matingPuzzle = isMatingPuzzle(puzzle);
+        boolean correct = matingPuzzle
+                ? MatePuzzleVerifier.isForcingMove(board, uci, remainingMateMoves)
+                : puzzle.kind().equals("AVOID_MATE")
+                    ? puzzle.acceptedMoves().stream().anyMatch(move -> sameMove(move, uci))
+                    : sameMove(uci, expectedMove(puzzle));
         if (!correct) return snapshot(true, false);
         if (!board.play(uci)) return snapshot(false, null);
-        moveIndex++;
         lastPlayedMove = uci.toLowerCase(java.util.Locale.ROOT);
-        if (!puzzle.kind().equals("MISSED_MATE") && !puzzle.kind().equals("FOUND_MATE")) {
+        playedLine.add(lastPlayedMove);
+        if (!matingPuzzle) {
             status = Status.SOLVED;
         } else {
-            String solvingSide = playerSide != null ? playerSide : board.sideToMove();
-            while (!board.isCheckmate() && !board.isStalemate() && !board.sideToMove().equals(solvingSide)) {
-                String opponentMove = expectedMove(puzzle);
-                if (opponentMove == null || !board.play(opponentMove)) break;
-                lastPlayedMove = opponentMove;
-                moveIndex++;
+            remainingMateMoves--;
+            mateHint = null;
+            if (board.isCheckmate() && !board.sideToMove().equals(playerSide)) {
+                status = Status.SOLVED;
+            } else {
+                // The candidate was checked against every defense. Prefer the stored
+                // reply on its original branch; otherwise play a deterministic legal reply.
+                String preferred = storedContinuation(puzzle);
+                List<String> replies = board.legalMoves().stream().map(ChessPosition.LegalMove::uci).sorted().toList();
+                String reply = replies.stream().filter(move -> sameMove(move, preferred))
+                        .findFirst().orElseGet(() -> replies.get(0));
+                if (!board.play(reply)) throw new IllegalStateException("Verified reply became illegal.");
+                lastPlayedMove = reply;
+                playedLine.add(reply);
+                mateHint = chooseMateHint(puzzle, board);
             }
-            if (board.isCheckmate() && !board.sideToMove().equals(solvingSide)) status = Status.SOLVED;
         }
         currentPosition = board;
         hintStage = HintStage.NONE;
@@ -178,7 +195,8 @@ public final class PuzzleRoundController {
                 outOfTime,
                 currentPosition == null ? null : currentPosition.fen(),
                 puzzle == null ? null : expectedMove(puzzle),
-                puzzle == null ? null : lastPlayedMove
+                puzzle == null ? null : lastPlayedMove,
+                List.copyOf(playedLine)
         );
     }
 
@@ -187,12 +205,14 @@ public final class PuzzleRoundController {
         PuzzleSpec puzzle = puzzles.get(index);
         currentPosition = ChessPosition.fromFen(puzzle.fen());
         playerSide = currentPosition.sideToMove();
-        moveIndex = 0;
+        playedLine.clear();
         lastPlayedMove = null;
         if (puzzle.solutionLine().isEmpty()) throw new IllegalArgumentException("Puzzle solution line cannot be empty.");
         if (!sameMove(puzzle.solutionLine().get(0), puzzle.solutionUci())) {
             throw new IllegalArgumentException("Puzzle solution line must begin with the primary solution move.");
         }
+        remainingMateMoves = isMatingPuzzle(puzzle) ? (puzzle.solutionLine().size() + 1) / 2 : 0;
+        mateHint = isMatingPuzzle(puzzle) ? chooseMateHint(puzzle, currentPosition) : null;
         deadlineNanos = nowNanos.getAsLong() + perMoveSeconds * 1_000_000_000L;
         hintStage = HintStage.NONE;
         outOfTime = false;
@@ -208,10 +228,27 @@ public final class PuzzleRoundController {
         return puzzles.isEmpty() || index < 0 || index >= puzzles.size() ? null : puzzles.get(index);
     }
 
+    private static boolean isMatingPuzzle(PuzzleSpec puzzle) {
+        return puzzle.kind().equals("MISSED_MATE") || puzzle.kind().equals("FOUND_MATE");
+    }
+
+    /** A stored continuation is usable only as long as the actual replay follows that branch. */
+    private String storedContinuation(PuzzleSpec puzzle) {
+        if (playedLine.size() >= puzzle.solutionLine().size()) return null;
+        for (int i = 0; i < playedLine.size(); i++) {
+            if (!sameMove(playedLine.get(i), puzzle.solutionLine().get(i))) return null;
+        }
+        return puzzle.solutionLine().get(playedLine.size());
+    }
+
+    private String chooseMateHint(PuzzleSpec puzzle, ChessPosition board) {
+        String preferred = storedContinuation(puzzle);
+        if (MatePuzzleVerifier.isForcingMove(board, preferred, remainingMateMoves)) return preferred;
+        return MatePuzzleVerifier.firstForcingMove(board, remainingMateMoves);
+    }
+
     private String expectedMove(PuzzleSpec puzzle) {
-        return moveIndex >= 0 && moveIndex < puzzle.solutionLine().size()
-                ? puzzle.solutionLine().get(moveIndex)
-                : null;
+        return isMatingPuzzle(puzzle) ? mateHint : storedContinuation(puzzle);
     }
 
     private static void requireTimerRange(int seconds) {
