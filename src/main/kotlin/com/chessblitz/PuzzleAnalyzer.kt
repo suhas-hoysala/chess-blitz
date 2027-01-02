@@ -92,14 +92,14 @@ class PuzzleAnalyzer(
 
         userPositions.forEach { position ->
             onProgress("Checking ply ${position.ply + 1}/${positions.size}: ${position.moveUci}")
-            val before = engine.analyze(position.fen, discoveryDepth)
+            val before = analyzePosition(game, position, "discovery before played move", position.fen, discoveryDepth)
             val playedBoard = ChessPosition.fromFen(position.fen)
             if (!playedBoard.play(position.moveUci)) return@forEach
 
             val immediateStalemate = playedBoard.isStalemate()
             val immediateMate = playedBoard.isCheckmate()
             val afterPlayed = if (immediateStalemate || immediateMate) null
-            else engine.analyze(playedBoard.fen(), discoveryDepth)
+            else analyzePosition(game, position, "discovery after played move", playedBoard.fen(), discoveryDepth)
             val discoverySignal = CandidatePrioritizer.evaluationSignalWeight(
                 position = position,
                 bestMove = before.bestMove,
@@ -135,7 +135,7 @@ class PuzzleAnalyzer(
             }
             val possibleMissedMate = expectedMateIn != null
             if (possibleMissedMate) {
-                onProgress("Mate-in-two candidate at ply ${position.ply + 1}; verifying at depth…")
+                onProgress("Mate-in-$expectedMateIn candidate at ply ${position.ply + 1}; verifying at depth…")
                 candidates += CandidatePosition(
                     position = position,
                     discoveryBefore = before,
@@ -165,11 +165,12 @@ class PuzzleAnalyzer(
                 verificationDepth,
                 (8 + largestDetectedMate * 2).coerceAtMost(24),
             )
-            val confirmedBefore = engine.analyze(position.fen, candidateVerificationDepth)
+            onProgress("Verifying ply ${position.ply + 1}/${positions.size} at depth $candidateVerificationDepth.")
+            val confirmedBefore = analyzePosition(game, position, "verification before played move", position.fen, candidateVerificationDepth)
             val playedBoard = ChessPosition.fromFen(position.fen)
             if (!playedBoard.play(position.moveUci)) return@forEach
             val confirmedAfterPlayed = if (playedBoard.isCheckmate() || playedBoard.isStalemate()) null
-            else engine.analyze(playedBoard.fen(), candidateVerificationDepth)
+            else analyzePosition(game, position, "verification after played move", playedBoard.fen(), candidateVerificationDepth)
 
             val missedMateConfirmed = candidate.possibleMissedMate &&
                 confirmedBefore.mateIn == candidate.expectedMateIn &&
@@ -270,6 +271,13 @@ class PuzzleAnalyzer(
             puzzles = puzzles.distinctBy(Puzzle::id),
         )
     }
+
+    private fun analyzePosition(game: ChessGame, position: GamePosition, phase: String, fen: String, depth: Int): EngineResult =
+        try {
+            engine.analyze(fen, depth)
+        } catch (e: StockfishSearchException) {
+            throw StockfishSearchException("Game ${game.id}; ply ${position.ply + 1}, played ${position.moveUci}; $phase (depth $depth). ${e.message}", e)
+        }
 
     private fun candidatePriority(candidate: CandidatePosition): Double =
         candidate.moveSignalWeight +

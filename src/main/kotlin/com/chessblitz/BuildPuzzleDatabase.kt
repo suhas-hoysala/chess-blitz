@@ -36,6 +36,7 @@ internal data class PuzzleBuildOptions(
 
 internal data class PuzzleBuildResult(
     val verified: Int, val analyzed: Int, val target: Int?, val archivesComplete: Boolean = true,
+    val pending: Int = 0,
 ) {
     val complete: Boolean get() = target?.let { verified >= it } ?: archivesComplete
 }
@@ -47,6 +48,7 @@ internal class PuzzleDatabaseBuilder(
     private val analyzeGame: (ChessGame, String, Set<PuzzleCondition>) -> GameAnalysisResult,
     private val log: (String) -> Unit = {},
     private val requiredConditions: Set<PuzzleCondition> = PuzzleCondition.all,
+    private val onFailure: (String, Throwable) -> Unit = { context, error -> log(AnalysisDiagnostics.redact("$context\n${AnalysisDiagnostics.describe(error)}")) },
 ) {
     fun build(
         options: PuzzleBuildOptions,
@@ -57,9 +59,10 @@ internal class PuzzleDatabaseBuilder(
         var verified = repository.countVerifiedPuzzles()
         var analyzed = 0
         var archivesComplete = true
+        var pending = 0
         fun targetReached() = options.target?.let { verified >= it } ?: false
         fun progress() = "$verified" + (options.target?.let { " / $it" } ?: "")
-        fun result() = PuzzleBuildResult(verified, analyzed, options.target, archivesComplete)
+        fun result() = PuzzleBuildResult(verified, analyzed, options.target, archivesComplete, pending)
         log("Catalog contains ${progress()} verified puzzles.")
         if (targetReached()) return result()
         val completed = repository.loadAnalyzedGameIds(requiredConditions).toMutableSet()
@@ -73,21 +76,29 @@ internal class PuzzleDatabaseBuilder(
                 val player = PuzzleSources.playerFor(game, sources) ?: game.white
                 log("Analyzing ${game.white} vs ${game.black} (${game.id}): ${missing.joinToString { it.name }}")
                 val analysis = try {
-                    analyzeGame(game, player, missing)
+                    analyzeWithRecovery(game, player, missing, analyzeGame, onFailure)
                 } catch (e: InvalidGamePgnException) {
                     archivesComplete = false
-                    log("Cannot fully replay game ${game.id}: ${e.message}. Leaving its conditions pending.")
+                    pending++
+                    onFailure("Cannot fully replay game ${game.id}. Leaving its conditions pending.", e)
                     continue
                 }
                 if (analysis.positions.isEmpty()) {
                     archivesComplete = false
-                    log("Skipping game without analyzable positions; conditions remain pending.")
+                    pending++
+                    // Retain newly fetched PGNs even when no condition completed.
+                    repository.save(analysis.copy(testedConditions = emptySet(), puzzles = emptyList()))
+                    log("Saved pending game ${game.id} without completed conditions; it can be retried on the next run.")
                     continue
                 }
                 val newPuzzles = analysis.puzzles.filter(Puzzle::isVerifiedPuzzle).distinctBy(Puzzle::id)
                 val added = repository.save(analysis.copy(puzzles = newPuzzles))
                 if (repository.testedConditions(game.id).containsAll(requiredConditions)) completed.add(game.id)
-                else archivesComplete = false
+                else {
+                    archivesComplete = false
+                    pending++
+                    log("Game ${game.id} has unfinished conditions; saved completed checks and will retry later.")
+                }
                 verified += added
                 analyzed++
                 log("Saved $added new verified puzzles; ${progress()} total.")
@@ -102,8 +113,8 @@ internal class PuzzleDatabaseBuilder(
             for (source in sources) {
                 if (targetReached()) return result()
                 log("Fetching @$source archives (pass ${sample + 1}/${options.samples})…")
-                // Only handle archive fetch failures here. Engine/DB failures must stop the
-                // task rather than being mistaken for an unavailable public archive.
+                // Only handle archive fetch failures here. Search recovery happens per game;
+                // configuration, database and unexpected failures must still propagate.
                 val batches = try {
                     fetchGames(source, seed + sample).iterator()
                 } catch (e: InterruptedException) {
@@ -111,7 +122,7 @@ internal class PuzzleDatabaseBuilder(
                     throw e
                 } catch (e: Exception) {
                     archivesComplete = false
-                    log("Could not fetch @$source: ${e.message}. Continuing with other sources.")
+                    onFailure("Could not fetch @$source. Continuing with other sources.", e)
                     continue
                 }
                 while (!targetReached()) {
@@ -122,7 +133,7 @@ internal class PuzzleDatabaseBuilder(
                         throw e
                     } catch (e: Exception) {
                         archivesComplete = false
-                        log("Could not fetch @$source: ${e.message}. Continuing with other sources.")
+                        onFailure("Could not fetch @$source. Continuing with other sources.", e)
                         break
                     }
                     scan(batch)
@@ -139,6 +150,8 @@ private const val USAGE = """Usage: ./gradlew buildPuzzleDatabase --args="--user
   --samples    Archive passes (default: 1)
 Uses the app's .env and environment variables to select H2 or PostgreSQL.
 Set ARCHIVES_TO_IMPORT=all (default) to scan every available monthly archive.
+STOCKFISH_TIMEOUT_SECONDS (default 90) controls the first search watchdog; a fresh engine retries once at double that budget.
+Diagnostics: APP_DATA_DIR/logs/database-builder.log (default ~/.chessblitz/logs).
 """
 
 fun main(args: Array<String>) {
@@ -146,8 +159,19 @@ fun main(args: Array<String>) {
         println(USAGE)
         return
     }
+    var diagnostics: AnalysisDiagnostics? = null
     try {
         val config = AppConfig.load()
+        val log = AnalysisDiagnostics(config.dataDirectory, "database-builder.log").also { diagnostics = it }
+        fun progress(message: String) {
+            println(log.info(message))
+            log.writeFailure?.let(System.err::println)
+        }
+        fun failure(context: String, e: Throwable) {
+            System.err.println(log.error(context, e))
+            log.writeFailure?.let(System.err::println)
+        }
+        println("Database builder diagnostics: ${log.file}")
         val options = PuzzleBuildOptions.parse(args)
         require(config.puzzleApiUrl == null) {
             "PUZZLE_API_URL is read-only. Unset it and configure the actual database on a trusted importer."
@@ -155,19 +179,19 @@ fun main(args: Array<String>) {
         val repository = GameAnalysisRepository(config.dataDirectory, config.postgres)
         val state = try {
             LocalStore(config.dataDirectory).load(readOnly = true)
-        } catch (_: Exception) {
-            println("Could not read optional local game cache; importing public archives instead.")
+        } catch (e: Exception) {
+            failure("Could not read optional local game cache; importing public archives instead.", e)
             PersistentState()
         }
         val sources = options.usernames ?: (state.preferredUsernames + config.defaultSources).distinct()
         val cachedGames = if (options.usernames == null) state.games else
             state.games.filter { PuzzleSources.playerFor(it, sources) != null }
-        println("Building puzzle database (${if (config.postgres == null) "local H2" else "PostgreSQL"}).")
+        progress("Building puzzle database (${if (config.postgres == null) "local H2" else "PostgreSQL"}). Stockfish search budget: ${config.stockfishTimeoutSeconds}s, then one retry at double the budget.")
         val client = ChessComClient()
-        StockfishEngine(config.stockfishPath).use { engine ->
+        StockfishEngine(config.stockfishPath, java.time.Duration.ofSeconds(config.stockfishTimeoutSeconds), ::progress).use { engine ->
             val configuredEngine by lazy {
                 val executable = StockfishProvisioner().ensureAvailable(
-                    configuredPath = config.stockfishPath, dataDirectory = config.dataDirectory, onProgress = ::println,
+                    configuredPath = config.stockfishPath, dataDirectory = config.dataDirectory, onProgress = ::progress,
                 )
                 engine.configureExecutablePath(executable.toString())
                 engine
@@ -175,18 +199,22 @@ fun main(args: Array<String>) {
             // Only provision Stockfish if an untested engine-dependent condition actually needs it.
             val analyzer = PuzzleAnalyzer(object : AnalysisEngine {
                 override fun analyze(fen: String, depth: Int) = configuredEngine.analyze(fen, depth)
-            }, samplingSeed = config.samplingSeed, includeFoundMates = true, onProgress = ::println)
+            }, samplingSeed = config.samplingSeed, includeFoundMates = true, onProgress = ::progress)
             val result = PuzzleDatabaseBuilder(
                 repository,
                 fetchGames = { source, seed -> client.fetchGameBatches(source, config.archivesToImport, seed) },
                 analyzeGame = { game, player, missing -> analyzer.analyzeBothPlayers(game, player, missing) },
-                log = ::println,
+                log = ::progress,
+                onFailure = ::failure,
             ).build(options, sources, cachedGames, config.samplingSeed)
-            println("Finished: ${result.verified} verified puzzles, ${result.analyzed} newly analyzed games.")
-            if (!result.complete) error("Import incomplete. Saved progress is retained; rerun to resume.")
+            progress("Finished: ${result.verified} verified puzzles, ${result.analyzed} analyzed games, ${result.pending} games with pending conditions.")
+            if (!result.complete) error("Import incomplete. Saved progress is retained; rerun to resume. For slow positions increase STOCKFISH_TIMEOUT_SECONDS in .env.")
         }
     } catch (e: Exception) {
-        System.err.println("Puzzle database build failed: ${e.message}")
+        val report = diagnostics?.error("Puzzle database build failed or incomplete. Saved progress is retained.", e)
+            ?: AnalysisDiagnostics.redact(AnalysisDiagnostics.describe(e))
+        System.err.println(report)
+        diagnostics?.let { System.err.println("Diagnostics: ${it.file}"); it.writeFailure?.let(System.err::println) }
         exitProcess(1)
     }
 }

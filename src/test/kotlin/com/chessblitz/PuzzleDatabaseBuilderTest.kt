@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.assertFails
@@ -125,6 +126,62 @@ class PuzzleDatabaseBuilderTest {
         assertEquals(listOf("alice"), LocalStore(directory).load(readOnly = true).preferredUsernames)
         assertEquals(json, Files.readString(path))
         assertEquals(1L, Files.list(directory).use { it.count() })
+    }
+
+    @Test fun `exhausted engine retry saves pending PGN continues other games and resumes only missing conditions`() {
+        val repo = GameAnalysisRepository(directory)
+        val slow = game("slow")
+        val fast = game("fast")
+        val required = PuzzleCondition.legacy + PuzzleCondition.FORK
+        val scanCalls = mutableListOf<Pair<String, Set<PuzzleCondition>>>()
+        val failures = mutableListOf<String>()
+        val first = PuzzleDatabaseBuilder(repo,
+            fetchGames = { _, _ -> sequenceOf(listOf(slow, fast, slow)) },
+            analyzeGame = { source, user, conditions ->
+                scanCalls += source.id to conditions
+                if (source.id == slow.id && conditions.any { it in PuzzleCondition.legacy })
+                    throw StockfishSearchException("timed out at depth 14")
+                analyze(source, user, conditions)
+            },
+            requiredConditions = required,
+            onFailure = { context, error -> failures += "$context: ${error.message}" },
+        ).build(PuzzleBuildOptions(), listOf("alice"), emptyList(), 42)
+        assertFalse(first.complete)
+        assertEquals(1, first.pending)
+        assertEquals(1, failures.size)
+        assertContains(failures.single(), "timed out at depth 14")
+        assertEquals(slow.pgn, repo.loadGamePgn(slow.id))
+        assertEquals(setOf(PuzzleCondition.FORK), repo.testedConditions(slow.id))
+        assertEquals(required, repo.testedConditions(fast.id))
+        assertEquals(listOf(slow.id to required, slow.id to setOf(PuzzleCondition.FORK), fast.id to required), scanCalls)
+        val resumedCalls = mutableListOf<Set<PuzzleCondition>>()
+        val resumed = PuzzleDatabaseBuilder(repo,
+            fetchGames = { _, _ -> emptySequence() },
+            analyzeGame = { source, user, conditions ->
+                assertEquals(slow.id, source.id)
+                resumedCalls += conditions
+                analyze(source, user, conditions)
+            },
+            requiredConditions = required,
+        ).build(PuzzleBuildOptions(), listOf("alice"), emptyList(), 42)
+        assertTrue(resumed.complete)
+        assertEquals(listOf(PuzzleCondition.legacy), resumedCalls)
+        assertEquals(required, repo.testedConditions(slow.id))
+    }
+
+    @Test fun `engine only failed game is persisted with no completed conditions`() {
+        val repo = GameAnalysisRepository(directory)
+        val slow = game("slow")
+        val result = PuzzleDatabaseBuilder(repo,
+            fetchGames = { _, _ -> sequenceOf(listOf(slow)) },
+            analyzeGame = { _, _, _ -> throw StockfishSearchException("timed out") },
+            requiredConditions = PuzzleCondition.legacy,
+        ).build(PuzzleBuildOptions(), listOf("alice"), emptyList(), 42)
+        assertFalse(result.complete)
+        assertEquals(1, result.pending)
+        assertEquals(slow.pgn, repo.loadGamePgn(slow.id))
+        assertEquals(emptySet(), repo.testedConditions(slow.id))
+        assertEquals(listOf(slow.id), repo.loadPendingGames().map(ChessGame::id))
     }
 
     private fun game(id: String) = ChessGame(

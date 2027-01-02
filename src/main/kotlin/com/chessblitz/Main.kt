@@ -9,6 +9,8 @@ import java.net.URI
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.nio.file.Path
+import java.nio.file.Files
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -33,8 +35,8 @@ fun main() {
     SwingUtilities.invokeLater {
         val config = try {
             AppConfig.load()
-        } catch (_: Exception) {
-            JOptionPane.showMessageDialog(null, "Check the database/source settings in .env. Remote databases require APP_ENV=production.",
+        } catch (e: Exception) {
+            JOptionPane.showMessageDialog(null, "Check the settings in .env: ${AnalysisDiagnostics.redact(e.message.orEmpty())}",
                 "ChessBlitz configuration error", JOptionPane.ERROR_MESSAGE)
             return@invokeLater
         }
@@ -43,9 +45,11 @@ fun main() {
         val state = try {
             store.load()
         } catch (e: Exception) {
+            val diagnostics = AnalysisDiagnostics(config.dataDirectory, "desktop-analysis.log")
+            diagnostics.error("Could not read local data; the file was left untouched.", e)
             JOptionPane.showMessageDialog(
                 null,
-                "Could not read local data: ${e.message}\nThe file was left untouched.",
+                "Could not read local data: ${AnalysisDiagnostics.redact(e.message.orEmpty())}\nThe file was left untouched.\nDiagnostics: ${diagnostics.file}",
                 "ChessBlitz data error",
                 JOptionPane.ERROR_MESSAGE,
             )
@@ -81,7 +85,8 @@ private class ChessBlitzWindow(
     initialState: PersistentState,
 ) {
     private val chessCom = ChessComClient()
-    private val engine = StockfishEngine(config.stockfishPath)
+    private val diagnostics = AnalysisDiagnostics(config.dataDirectory, "desktop-analysis.log")
+    private val engine = StockfishEngine(config.stockfishPath, Duration.ofSeconds(config.stockfishTimeoutSeconds), ::logProgress)
     private var state = if (initialState.chessComUsername == null) initialState else initialState.copy(
         preferredUsernames = (initialState.preferredUsernames + initialState.chessComUsername).distinct(),
         chessComUsername = null,
@@ -91,6 +96,8 @@ private class ChessBlitzWindow(
     } ?: 5
     private var soundEnabled = initialState.soundEnabled
     private var stockfishReady = false
+    private var stockfishPreparing = false
+    private var nextStockfishAttemptAt = 0L
     private var importWorkerRunning = false
     private var analysisWorkerRunning = false
     private val nextGameAnalysisAttemptAt = mutableMapOf<String, Long>()
@@ -112,6 +119,12 @@ private class ChessBlitzWindow(
     )
     private val progressLog = AnalysisProgressLog()
     private val progressArea = JTextArea()
+    private val progressScroll = JScrollPane(progressArea)
+    private val lastFailureButton = ChessButton("Latest error").apply {
+        isEnabled = false
+        addActionListener { showLatestError() }
+    }
+    private val logFileStatus = JLabel().apply { foreground = MUTED; font = Font("Dialog", Font.PLAIN, 12) }
     private val catalogBreakdownPanel = CatalogBreakdownPanel()
     private val readinessLabel = JLabel()
     private val startButton = ChessButton("Play", primary = true)
@@ -153,7 +166,14 @@ private class ChessBlitzWindow(
         frame.layout = BorderLayout(12, 12)
         frame.add(header(), BorderLayout.NORTH)
         frame.add(menuScreens(), BorderLayout.CENTER)
-        frame.add(statusLabel.apply { foreground = MUTED; border = BorderFactory.createEmptyBorder(0, 16, 10, 16) }, BorderLayout.SOUTH)
+        frame.add(JPanel(BorderLayout(12, 0)).apply {
+            background = BG
+            border = BorderFactory.createEmptyBorder(0, 16, 10, 16)
+            add(statusLabel.apply { foreground = MUTED }, BorderLayout.CENTER)
+            add(ChessButton("View logs").apply {
+                addActionListener { navigation.showScreen(MenuScreen.LOGS) }
+            }, BorderLayout.EAST)
+        }, BorderLayout.SOUTH)
         frame.addWindowListener(object : WindowAdapter() {
             override fun windowClosed(event: WindowEvent) {
                 roundTimer.stop()
@@ -169,7 +189,8 @@ private class ChessBlitzWindow(
         persist()
         refreshReadiness()
         frame.isVisible = true
-        logProgress(if (config.puzzleApiUrl == null) "Public game import and Stockfish analysis run in the background." else "Retrieving verified puzzles from the online catalog.")
+        logProgress("Session started. Diagnostics: ${diagnostics.file}")
+        logProgress(if (config.puzzleApiUrl == null) "Public game import and Stockfish analysis run in the background. Stockfish search budget: ${config.stockfishTimeoutSeconds}s, then one retry at double the budget." else "Retrieving verified puzzles from the online catalog.")
         if (config.puzzleApiUrl == null) prepareStockfish()
         maintenanceTick()
         maintenanceTimer.start()
@@ -216,10 +237,10 @@ private class ChessBlitzWindow(
                     persist()
                     refreshReadiness()
                     logProgress("Loaded ${puzzles.size} verified puzzles from ${if (config.postgres == null) "local H2" else "PostgreSQL"}.")
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     nextStorageAttemptAt = System.currentTimeMillis() + ANALYSIS_RETRY_MILLIS
                     statusLabel.text = "Puzzle database unavailable. Check settings; cached puzzles still work."
-                    logProgress(statusLabel.text)
+                    logFailure("Puzzle database unavailable; will retry. Cached puzzles still work.", e)
                 }
                 maintenanceTick()
             }
@@ -242,8 +263,9 @@ private class ChessBlitzWindow(
                     refreshReadiness()
                     statusLabel.text = "Online puzzle catalog refreshed."
                     logProgress("Online catalog refreshed: ${incoming.size} verified puzzles.")
-                } catch (_: Exception) {
-                    statusLabel.text = "Online catalog unavailable; using cached puzzles."
+                } catch (e: Exception) {
+                    statusLabel.text = "Online catalog unavailable; using cached puzzles. View Logs."
+                    logFailure("Online catalog refresh failed.", e)
                 }
             }
         }.execute()
@@ -475,28 +497,89 @@ private class ChessBlitzWindow(
         progressArea.foreground = TEXT
         progressArea.font = Font("Monospaced", Font.PLAIN, 12)
         progressArea.margin = java.awt.Insets(12, 12, 12, 12)
+        progressScroll.border = BorderFactory.createLineBorder(EDGE)
+        logFileStatus.text = "Persistent logs: ${diagnostics.file.fileName}"
+        logFileStatus.toolTipText = diagnostics.file.toString()
         return JPanel(BorderLayout(0, 12)).apply {
             background = BG
             border = BorderFactory.createEmptyBorder(18, 18, 18, 18)
             add(catalogBreakdownPanel, BorderLayout.NORTH)
-            add(JScrollPane(progressArea).apply {
-                border = BorderFactory.createLineBorder(EDGE)
-            }, BorderLayout.CENTER)
+            add(progressScroll, BorderLayout.CENTER)
+            add(JPanel(BorderLayout(10, 6)).apply {
+                background = BG
+                add(logFileStatus, BorderLayout.NORTH)
+                add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 8, 0)).apply {
+                    background = BG
+                    add(lastFailureButton)
+                    add(ChessButton("Open log folder").apply { addActionListener { openLogFolder() } })
+                    add(ChessButton("Copy recent log").apply {
+                        addActionListener {
+                            try {
+                                java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(
+                                    java.awt.datatransfer.StringSelection(progressLog.snapshot().joinToString("\n")), null)
+                            } catch (e: Exception) {
+                                logFailure("Could not copy log to clipboard.", e)
+                            }
+                        }
+                    })
+                }, BorderLayout.CENTER)
+            }, BorderLayout.SOUTH)
         }
     }
 
-    private fun logProgress(message: String) {
+    private fun showLatestError() {
+        val error = diagnostics.lastFailure ?: return
+        val area = JTextArea(error).apply {
+            isEditable = false
+            lineWrap = true
+            wrapStyleWord = true
+            font = Font("Monospaced", Font.PLAIN, 12)
+            caretPosition = 0
+        }
+        JOptionPane.showMessageDialog(frame, JScrollPane(area).apply {
+            preferredSize = Dimension(700, 400)
+        }, "Latest analysis error", JOptionPane.ERROR_MESSAGE)
+    }
+
+    private fun openLogFolder() {
+        try {
+            Files.createDirectories(diagnostics.file.parent)
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+                Desktop.getDesktop().open(diagnostics.file.parent.toFile())
+                return
+            }
+        } catch (e: Exception) {
+            logProgress("Could not open log folder: ${AnalysisDiagnostics.redact(e.message.orEmpty())}")
+        }
+        JOptionPane.showMessageDialog(frame, JTextField(diagnostics.file.parent.toString(), 42).apply {
+            isEditable = false
+        }, "Log folder", JOptionPane.INFORMATION_MESSAGE)
+    }
+
+    private fun logProgress(message: String) = appendVisibleLog(diagnostics.info(message))
+
+    private fun logFailure(context: String, error: Throwable) = appendVisibleLog(diagnostics.error(context, error))
+
+    private fun appendVisibleLog(entry: String) {
         val update = {
-            val timestamp = DateTimeFormatter.ofPattern("HH:mm:ss")
-                .format(Instant.now().atZone(ZoneId.systemDefault()))
-            val lines = progressLog.append("[$timestamp] $message")
+            val scrollbar = progressScroll.verticalScrollBar
+            val previousScroll = scrollbar.value
+            val follow = previousScroll + scrollbar.visibleAmount >= scrollbar.maximum - 4
+            val lines = progressLog.append(entry)
             progressArea.text = lines.joinToString("\n")
-            progressArea.caretPosition = progressArea.document.length
+            if (follow) progressArea.caretPosition = progressArea.document.length
+            else SwingUtilities.invokeLater { scrollbar.value = previousScroll }
+            lastFailureButton.isEnabled = diagnostics.lastFailure != null
+            logFileStatus.text = diagnostics.writeFailure?.let { "Log file unavailable — recent activity is still visible." }
+                ?: "Persistent logs: ${diagnostics.file.fileName}"
+            logFileStatus.toolTipText = diagnostics.writeFailure ?: diagnostics.file.toString()
         }
         if (SwingUtilities.isEventDispatchThread()) update() else SwingUtilities.invokeLater(update)
     }
 
     private fun prepareStockfish() {
+        if (stockfishPreparing) return
+        stockfishPreparing = true
         statusLabel.text = "Checking Stockfish configuration…"
         object : SwingWorker<Path, String>() {
             override fun doInBackground(): Path =
@@ -515,6 +598,7 @@ private class ChessBlitzWindow(
             }
 
             override fun done() {
+                stockfishPreparing = false
                 try {
                     val executable = get()
                     engine.configureExecutablePath(executable.toString())
@@ -524,9 +608,9 @@ private class ChessBlitzWindow(
                     maintenanceTick()
                 } catch (e: Exception) {
                     stockfishReady = false
-                    val message = "Stockfish setup failed: ${e.cause?.message ?: e.message}. Background imports will continue; analysis will retry later."
-                    statusLabel.text = message
-                    logProgress(message)
+                    nextStockfishAttemptAt = System.currentTimeMillis() + ANALYSIS_RETRY_MILLIS
+                    statusLabel.text = "Stockfish setup failed; will retry. View Logs for details."
+                    logFailure("Stockfish setup failed; background imports can continue. Setup retries in five minutes.", e)
                 }
             }
         }
@@ -640,6 +724,7 @@ private class ChessBlitzWindow(
             if (!apiLoading && now >= nextApiRefreshAt) refreshRemoteCatalog()
             return
         }
+        if (!stockfishReady && !stockfishPreparing && now >= nextStockfishAttemptAt) prepareStockfish()
         if (analysisRepository == null) {
             if (!storageLoading && now >= nextStorageAttemptAt) loadCatalog()
             return
@@ -723,9 +808,8 @@ private class ChessBlitzWindow(
                     logProgress("Import complete: $fetchedCount games fetched; ${old.games.size} unique games available for analysis.")
                 } catch (e: Exception) {
                     nextImportAttemptAt[username] = System.currentTimeMillis() + IMPORT_RETRY_MILLIS
-                    val message = "Background import will retry: ${e.cause?.message ?: e.message}. Previously saved batches are retained."
-                    statusLabel.text = message
-                    logProgress(message)
+                    statusLabel.text = "Background import will retry. View Logs for details."
+                    logFailure("Background import for @$username failed; previously saved batches are retained.", e)
                 } finally {
                     maintenanceTick()
                 }
@@ -753,8 +837,11 @@ private class ChessBlitzWindow(
                     ?: throw IllegalStateException("Analysis database unavailable")
                 val missing = PuzzleCondition.all - repository.testedConditions(game.id)
                 publish("Checking untested conditions: ${missing.joinToString { it.name }}")
-                val analysis = analyzer.analyzeBothPlayers(game, username, missing)
-                if (analysis.positions.isNotEmpty()) repository.save(analysis)
+                val analysis = analyzeWithRecovery(game, username, missing,
+                    analyze = { source, player, conditions -> analyzer.analyzeBothPlayers(source, player, conditions) },
+                    onFailure = ::logFailure,
+                )
+                repository.save(analysis)
                 return analysis.copy(testedConditions = repository.testedConditions(game.id))
             }
 
@@ -782,7 +869,9 @@ private class ChessBlitzWindow(
                         return
                     }
                     val count = PuzzleReadiness.verifiedCount(this@ChessBlitzWindow.state.puzzles)
-                    statusLabel.text = "Game analysis complete. View Settings → Logs for details."
+                    statusLabel.text = if (analysis.testedConditions.containsAll(PuzzleCondition.all))
+                        "Game analysis complete. View Logs for details."
+                    else "Game analysis incomplete; remaining conditions will retry. View Logs."
                     logProgress("Finished ${game.white} vs ${game.black}: ${analysis.positions.size} positions checked; ${analysis.puzzles.size} tactical puzzles verified; $count / ${PuzzleReadiness.MINIMUM_PUZZLES} ready.")
                     logProgress("Background analysis remains active during puzzle play; scanning continues across unanalyzed games.")
                     refreshReadiness()
@@ -794,9 +883,8 @@ private class ChessBlitzWindow(
                 } catch (e: Exception) {
                     nextAnalysisAt = System.currentTimeMillis() + ANALYSIS_RETRY_MILLIS
                     nextGameAnalysisAttemptAt[game.id] = nextAnalysisAt
-                    val message = "Background analysis failed; will retry. Check the engine and database configuration."
-                    statusLabel.text = message
-                    logProgress(message)
+                    statusLabel.text = "Background analysis failed; will retry. View Logs for details."
+                    logFailure("Background analysis failed for ${game.id} (${game.white} vs ${game.black}); will retry in five minutes.", e)
                 } finally {
                     maintenanceTick()
                 }
@@ -1105,7 +1193,8 @@ private class ChessBlitzWindow(
             store.save(state)
             return true
         } catch (e: Exception) {
-            statusLabel.text = "Could not save local data: ${e.message}"
+            statusLabel.text = "Could not save local data. View Logs for details."
+            logFailure("Could not save local data.", e)
             return false
         }
     }
