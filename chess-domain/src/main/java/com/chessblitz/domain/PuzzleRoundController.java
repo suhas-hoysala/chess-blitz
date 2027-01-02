@@ -7,6 +7,9 @@ import java.util.function.LongSupplier;
 
 /** Platform-neutral timed puzzle state machine; the Kotlin UI adapts its snapshots for display. */
 public final class PuzzleRoundController {
+    public static final int POINTS_PER_CORRECT_MOVE = 10;
+    public static final int HINT_COST = 5;
+
     public enum Status { IDLE, ACTIVE, SOLVED, FAILED, TIMED_OUT, EMPTY, COMPLETE }
     public enum HintStage { NONE, PIECE, MOVE }
 
@@ -38,11 +41,16 @@ public final class PuzzleRoundController {
             String currentFen,
             String expectedMove,
             String lastMove,
-            List<String> playedLine
+            List<String> playedLine,
+            int puzzlePoints,
+            int roundPoints
     ) {}
 
     private final LongSupplier nowNanos;
-    private int perMoveSeconds;
+    private int puzzleSeconds;
+    private int puzzlePoints;
+    private int roundPoints;
+    private long finishedRemainingMillis;
     private List<PuzzleSpec> puzzles = List.of();
     private int index = -1;
     private long deadlineNanos;
@@ -62,7 +70,7 @@ public final class PuzzleRoundController {
 
     public PuzzleRoundController(int perMoveSeconds, LongSupplier nowNanos) {
         requireTimerRange(perMoveSeconds);
-        this.perMoveSeconds = perMoveSeconds;
+        this.puzzleSeconds = perMoveSeconds;
         this.nowNanos = Objects.requireNonNull(nowNanos, "nowNanos");
     }
 
@@ -71,12 +79,17 @@ public final class PuzzleRoundController {
         if (status == Status.ACTIVE) {
             throw new IllegalStateException("Timer settings cannot change during an active puzzle.");
         }
-        perMoveSeconds = seconds;
+        puzzleSeconds = seconds;
     }
 
     public synchronized Snapshot start(List<PuzzleSpec> queue) {
         puzzles = List.copyOf(queue);
         index = 0;
+        puzzlePoints = 0;
+        roundPoints = 0;
+        finishedRemainingMillis = 0;
+        hintStage = HintStage.NONE;
+        outOfTime = false;
         if (puzzles.isEmpty()) {
             status = Status.EMPTY;
             deadlineNanos = 0;
@@ -92,7 +105,10 @@ public final class PuzzleRoundController {
 
     public synchronized Snapshot submitMove(String uci) {
         if (status != Status.ACTIVE) return snapshot();
-        expireIfNeeded();
+        // Score at submission time, not after potentially expensive board verification.
+        long submittedAt = nowNanos.getAsLong();
+        expireIfNeeded(submittedAt);
+        long remainingAtSubmission = remainingMillis(submittedAt);
 
         PuzzleSpec puzzle = puzzles.get(index);
         ChessPosition board = currentPosition != null ? currentPosition : ChessPosition.fromFen(puzzle.fen());
@@ -105,6 +121,7 @@ public final class PuzzleRoundController {
                 : puzzle.acceptedMoves().stream().anyMatch(move -> sameMove(move, uci));
         if (!correct) return snapshot(true, false);
         if (!board.play(uci)) return snapshot(false, null);
+        if (!outOfTime) changePoints(POINTS_PER_CORRECT_MOVE);
         lastPlayedMove = uci.toLowerCase(java.util.Locale.ROOT);
         playedLine.add(lastPlayedMove);
         if (!matingPuzzle) {
@@ -129,30 +146,35 @@ public final class PuzzleRoundController {
         }
         currentPosition = board;
         hintStage = HintStage.NONE;
-        if (status == Status.ACTIVE) {
-            deadlineNanos = nowNanos.getAsLong() + perMoveSeconds * 1_000_000_000L;
-            outOfTime = false;
-        }
+        // One deadline for the entire puzzle, including its subsequent player moves.
+        if (status == Status.SOLVED) finishedRemainingMillis = remainingAtSubmission;
         return snapshot(true, correct);
     }
 
     public synchronized Snapshot requestHint() {
         if (status != Status.ACTIVE) return snapshot();
-        expireIfNeeded();
-        hintStage = switch (hintStage) {
+        expireIfNeeded(nowNanos.getAsLong());
+        HintStage nextStage = switch (hintStage) {
             case NONE -> HintStage.PIECE;
             case PIECE, MOVE -> HintStage.MOVE;
         };
+        // Charge each actually revealed hint, not repeated clicks on an already shown move.
+        if (nextStage != hintStage) changePoints(-HINT_COST);
+        hintStage = nextStage;
         return snapshot();
     }
 
     public synchronized Snapshot giveUp() {
-        if (status == Status.ACTIVE) status = Status.FAILED;
+        if (status == Status.ACTIVE) {
+            long now = nowNanos.getAsLong();
+            expireIfNeeded(now);
+            finishedRemainingMillis = remainingMillis(now);
+            status = Status.FAILED;
+        }
         return snapshot();
     }
 
     public synchronized Snapshot tick() {
-        if (status == Status.ACTIVE) expireIfNeeded();
         return snapshot();
     }
 
@@ -178,9 +200,14 @@ public final class PuzzleRoundController {
 
     private Snapshot snapshot(Boolean moveWasLegal, Boolean moveWasCorrect) {
         PuzzleSpec puzzle = currentPuzzle();
-        long remaining = status == Status.ACTIVE
-                ? Math.max(0L, (deadlineNanos - nowNanos.getAsLong() + 999_999L) / 1_000_000L)
-                : 0L;
+        long remaining = 0L;
+        if (status == Status.ACTIVE) {
+            long now = nowNanos.getAsLong();
+            expireIfNeeded(now);
+            remaining = remainingMillis(now);
+        } else if (status == Status.SOLVED || status == Status.FAILED) {
+            remaining = finishedRemainingMillis;
+        }
         return new Snapshot(
                 status,
                 puzzle,
@@ -194,7 +221,9 @@ public final class PuzzleRoundController {
                 currentPosition == null ? null : currentPosition.fen(),
                 puzzle == null ? null : expectedMove(puzzle),
                 puzzle == null ? null : lastPlayedMove,
-                List.copyOf(playedLine)
+                List.copyOf(playedLine),
+                puzzlePoints,
+                roundPoints
         );
     }
 
@@ -211,15 +240,26 @@ public final class PuzzleRoundController {
         }
         remainingMateMoves = isMatingPuzzle(puzzle) ? (puzzle.solutionLine().size() + 1) / 2 : 0;
         mateHint = isMatingPuzzle(puzzle) ? chooseMateHint(puzzle, currentPosition) : null;
-        deadlineNanos = nowNanos.getAsLong() + perMoveSeconds * 1_000_000_000L;
+        deadlineNanos = nowNanos.getAsLong() + puzzleSeconds * 1_000_000_000L;
+        puzzlePoints = 0;
+        finishedRemainingMillis = 0;
         hintStage = HintStage.NONE;
         outOfTime = false;
     }
 
-    private boolean expireIfNeeded() {
-        if (outOfTime || nowNanos.getAsLong() < deadlineNanos) return outOfTime;
-        outOfTime = true;
-        return true;
+    private void expireIfNeeded(long now) {
+        if (deadlineNanos - now <= 0L) outOfTime = true;
+    }
+
+    private long remainingMillis(long now) {
+        if (outOfTime) return 0L;
+        long nanos = Math.max(0L, deadlineNanos - now);
+        return (nanos + 999_999L) / 1_000_000L;
+    }
+
+    private void changePoints(int delta) {
+        puzzlePoints += delta;
+        roundPoints += delta;
     }
 
     private PuzzleSpec currentPuzzle() {
