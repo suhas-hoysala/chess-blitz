@@ -86,7 +86,7 @@ private class ChessBlitzWindow(
         preferredUsernames = (initialState.preferredUsernames + initialState.chessComUsername).distinct(),
         chessComUsername = null,
     )
-    private var secondsPerMove = TIMER_OPTIONS.minByOrNull {
+    private var secondsPerPuzzle = TIMER_OPTIONS.minByOrNull {
         kotlin.math.abs(it - initialState.puzzleSecondsPerMove.coerceIn(1, 60))
     } ?: 5
     private var soundEnabled = initialState.soundEnabled
@@ -112,6 +112,7 @@ private class ChessBlitzWindow(
     )
     private val progressLog = AnalysisProgressLog()
     private val progressArea = JTextArea()
+    private val catalogBreakdownPanel = CatalogBreakdownPanel()
     private val readinessLabel = JLabel()
     private val startButton = ChessButton("Play", primary = true)
 
@@ -123,7 +124,8 @@ private class ChessBlitzWindow(
     }
     private val puzzleTitle = JLabel("Ready when you are")
     private val timerBar = JProgressBar()
-    private val puzzleStatus = WrappedText("Each puzzle gives you $secondsPerMove seconds for one move.", bold = true)
+    private val roundScorePanel = RoundScorePanel()
+    private val puzzleStatus = WrappedText("Each puzzle gives you $secondsPerPuzzle seconds for the whole solution.", bold = true)
     private val contextLabel = WrappedText("Game details appear here after an attempt.")
     private val seedField = JTextField(20)
     private val openGameButton = ChessButton("Open original game").apply { isVisible = false; alignmentX = 0f }
@@ -133,11 +135,11 @@ private class ChessBlitzWindow(
         alignmentX = 0f
         addActionListener { toggleDefenseReview() }
     }
-    private val hintButton = ChessButton("Hint", primary = false)
+    private val hintButton = ChessButton("Hint (−5)", primary = false)
     private val roundButton = ChessButton("Start round", primary = true)
     private val roundTimer = Timer(100) { updateTimer() }
     private val maintenanceTimer = Timer(15_000) { maintenanceTick() }
-    private val puzzleRound = PuzzleRoundSession(secondsPerMove)
+    private val puzzleRound = PuzzleRoundSession(secondsPerPuzzle)
     private val timerSettings = JComboBox(TIMER_OPTIONS.toTypedArray())
     private lateinit var navigation: MenuNavigator
 
@@ -163,7 +165,7 @@ private class ChessBlitzWindow(
         })
         usernameField.text = state.preferredUsernames.joinToString(", ")
         seedField.text = (state.roundSeed ?: config.samplingSeed).toString()
-        state = state.copy(puzzleSecondsPerMove = secondsPerMove)
+        state = state.copy(puzzleSecondsPerMove = secondsPerPuzzle)
         persist()
         refreshReadiness()
         frame.isVisible = true
@@ -178,6 +180,7 @@ private class ChessBlitzWindow(
 
     private fun refreshReadiness() {
         val count = eligiblePuzzles().size
+        catalogBreakdownPanel.update(CatalogBreakdown.from(state.puzzles))
         val minimum = requiredPuzzles()
         readinessLabel.text = if (count >= minimum) "Ready to play"
             else if (state.excludedPuzzleTypes.isNotEmpty()) "No matching puzzles — change filters"
@@ -290,31 +293,33 @@ private class ChessBlitzWindow(
             background = BG
             border = BorderFactory.createEmptyBorder(24, 24, 24, 24)
         }
-        timerSettings.selectedItem = TIMER_OPTIONS.minByOrNull { kotlin.math.abs(it - secondsPerMove) } ?: 5
+        timerSettings.selectedItem = TIMER_OPTIONS.minByOrNull { kotlin.math.abs(it - secondsPerPuzzle) } ?: 5
         timerSettings.background = PANEL
         timerSettings.foreground = TEXT
         timerSettings.font = Font("Dialog", Font.BOLD, 13)
         timerSettings.addActionListener {
             val seconds = timerSettings.selectedItem as? Int ?: return@addActionListener
-            if (seconds == secondsPerMove) return@addActionListener
+            if (seconds == secondsPerPuzzle) return@addActionListener
             try {
                 val oldState = state
-                val previousSeconds = secondsPerMove
+                val previousSeconds = secondsPerPuzzle
                 puzzleRound.setPerMoveSeconds(seconds)
-                secondsPerMove = seconds
+                secondsPerPuzzle = seconds
                 state = state.copy(puzzleSecondsPerMove = seconds)
                 if (!persist()) {
                     state = oldState
-                    secondsPerMove = previousSeconds
+                    secondsPerPuzzle = previousSeconds
                     puzzleRound.setPerMoveSeconds(previousSeconds)
                     timerSettings.selectedItem = previousSeconds
                     return@addActionListener
                 }
-                setPuzzleStatus("Each puzzle gives you $seconds seconds for one move.")
-                timerBar.maximum = seconds * 10
-                timerBar.value = timerBar.maximum
-                timerBar.string = "$seconds.0 s"
-                statusLabel.text = "Puzzle timer saved: $seconds seconds per move."
+                if (puzzleRound.snapshot().status in setOf(RoundStatus.IDLE, RoundStatus.EMPTY)) {
+                    setPuzzleStatus("Each puzzle gives you $seconds seconds for the whole solution.")
+                    timerBar.maximum = seconds * 10
+                    timerBar.value = timerBar.maximum
+                    timerBar.string = "$seconds.0 s"
+                }
+                statusLabel.text = "Puzzle timer saved: $seconds seconds per puzzle."
             } catch (e: Exception) {
                 statusLabel.text = "Could not update puzzle timer: ${e.message}"
             }
@@ -326,13 +331,13 @@ private class ChessBlitzWindow(
                 BorderFactory.createLineBorder(EDGE),
                 BorderFactory.createEmptyBorder(18, 18, 18, 18),
             )
-            add(JLabel("<html><b>Puzzle timer</b><br/>Time allowed for each move.</html>").apply {
+            add(JLabel("<html><b>Puzzle timer</b><br/>Time allowed for the whole puzzle.</html>").apply {
                 foreground = TEXT
             }, BorderLayout.CENTER)
             add(JPanel(BorderLayout(8, 0)).apply {
                 background = PANEL
                 add(timerSettings, BorderLayout.CENTER)
-                add(JLabel("seconds per move").apply { foreground = MUTED }, BorderLayout.EAST)
+                add(JLabel("seconds per puzzle").apply { foreground = MUTED }, BorderLayout.EAST)
             }, BorderLayout.EAST)
         }
         val soundToggle = JCheckBox("Move and puzzle sounds", soundEnabled).apply {
@@ -470,9 +475,10 @@ private class ChessBlitzWindow(
         progressArea.foreground = TEXT
         progressArea.font = Font("Monospaced", Font.PLAIN, 12)
         progressArea.margin = java.awt.Insets(12, 12, 12, 12)
-        return JPanel(BorderLayout()).apply {
+        return JPanel(BorderLayout(0, 12)).apply {
             background = BG
             border = BorderFactory.createEmptyBorder(18, 18, 18, 18)
+            add(catalogBreakdownPanel, BorderLayout.NORTH)
             add(JScrollPane(progressArea).apply {
                 border = BorderFactory.createLineBorder(EDGE)
             }, BorderLayout.CENTER)
@@ -539,18 +545,19 @@ private class ChessBlitzWindow(
             add(reviewControls, BorderLayout.SOUTH)
         }
         timerBar.minimum = 0
-        timerBar.maximum = secondsPerMove * 10
+        timerBar.maximum = secondsPerPuzzle * 10
         timerBar.value = timerBar.maximum
         timerBar.isStringPainted = true
         timerBar.foreground = ACCENT
         timerBar.background = BG
-        timerBar.string = "$secondsPerMove.0 s"
+        timerBar.string = "$secondsPerPuzzle.0 s"
         val right = JPanel(BorderLayout(8, 12)).apply {
             background = PANEL
             border = BorderFactory.createCompoundBorder(
                 BorderFactory.createLineBorder(EDGE),
                 BorderFactory.createEmptyBorder(16, 16, 16, 16),
             )
+            add(roundScorePanel, BorderLayout.NORTH)
             val details = ScrollableColumn().apply {
                 background = PANEL
                 add(puzzleStatus)
@@ -801,6 +808,7 @@ private class ChessBlitzWindow(
         val current = puzzleRound.snapshot()
         if (current.status in setOf(RoundStatus.ACTIVE, RoundStatus.SOLVED, RoundStatus.FAILED)) {
             navigation.showScreen(MenuScreen.PLAY)
+            if (current.status == RoundStatus.ACTIVE) updateTimer()
             return
         }
         if (eligiblePuzzles().size < requiredPuzzles()) {
@@ -820,6 +828,8 @@ private class ChessBlitzWindow(
             reviewControls.clear()
             boardPanel.setPosition(ChessPosition.initial().fen(), false, false) {}
             timerBar.value = 0
+            timerBar.string = "No puzzles"
+            roundScorePanel.update(snapshot)
             roundButton.text = "Start round"
             roundButton.isEnabled = true
             hintButton.isEnabled = false
@@ -827,7 +837,7 @@ private class ChessBlitzWindow(
             return
         }
         showPuzzle(snapshot)
-        statusLabel.text = "Puzzle round started: ${snapshot.total} puzzles · seed $seed · $secondsPerMove seconds per move."
+        statusLabel.text = "Puzzle round started: ${snapshot.total} puzzles · seed $seed · $secondsPerPuzzle seconds per puzzle."
     }
 
     private fun onRoundButton() {
@@ -866,21 +876,23 @@ private class ChessBlitzWindow(
         reviewControls.clear()
         boardPanel.setPosition(puzzle.fen, board.sideToMove() == "BLACK", true, ::submitMove)
         applyHint(snapshot)
-        hintButton.text = "Hint"
+        hintButton.text = "Hint (−5)"
         hintButton.isEnabled = true
         timerSettings.isEnabled = false
         startButton.text = "Resume round"
         roundButton.text = "Give up"
         roundButton.isEnabled = true
+        timerBar.maximum = secondsPerPuzzle * 10
         updateTimerDisplay(snapshot)
-        roundTimer.start()
+        if (!snapshot.outOfTime) roundTimer.start()
     }
 
     private fun showHint() {
         val snapshot = puzzleRound.requestHint()
         val puzzle = snapshot.puzzle ?: return
+        if (snapshot.status != RoundStatus.ACTIVE) return
         soundEffects.hint()
-        if (snapshot.outOfTime) roundTimer.stop()
+        updateTimerDisplay(snapshot)
         applyHint(snapshot)
         when (snapshot.hintStage) {
             PuzzleHintStage.NONE -> Unit
@@ -890,8 +902,8 @@ private class ChessBlitzWindow(
             } else setPuzzleStatus("Hint: play ${snapshot.expectedMove ?: puzzle.solutionUci}.")
         }
         hintButton.text = when (snapshot.hintStage) {
-            PuzzleHintStage.NONE -> "Hint"
-            PuzzleHintStage.PIECE -> "Reveal move"
+            PuzzleHintStage.NONE -> "Hint (−5)"
+            PuzzleHintStage.PIECE -> "Reveal move (−5)"
             PuzzleHintStage.MOVE -> "Move shown"
         }
         hintButton.isEnabled = snapshot.hintStage != PuzzleHintStage.MOVE
@@ -914,6 +926,8 @@ private class ChessBlitzWindow(
     private fun submitMove(move: String) {
         soundEffects.move()
         val snapshot = puzzleRound.submitMove(move)
+        if (snapshot.moveWasLegal == null) return
+        updateTimerDisplay(snapshot)
         if (snapshot.moveWasLegal == false) {
             setPuzzleStatus("That move is not legal. Choose another move.")
             return
@@ -940,7 +954,7 @@ private class ChessBlitzWindow(
             applyHint(snapshot)
             boardPanel.flashWrongSquare(move.take(2))
             setPuzzleStatus(if (snapshot.outOfTime) {
-                "Time's up. Keep finding the line; use Hint if you need help."
+                "Time's up. Keep solving for practice; no more move points this puzzle."
             } else {
                 "Not quite. Try another move or use Hint."
             })
@@ -954,28 +968,33 @@ private class ChessBlitzWindow(
             )
             boardPanel.setLastMove(snapshot.lastMove)
             applyHint(snapshot)
-            hintButton.text = "Hint"
+            hintButton.text = "Hint (−5)"
             hintButton.isEnabled = true
-            setPuzzleStatus("Good move. Find the next move in the forced mate.")
-            timerBar.maximum = secondsPerMove * 10
-            updateTimerDisplay(snapshot)
-            roundTimer.start()
+            setPuzzleStatus(if (snapshot.outOfTime) "Good move. Keep solving for practice; no more move points this puzzle."
+                else "Good move. Find the next move in the forced mate.")
         }
     }
 
     private fun updateTimer() {
         val snapshot = puzzleRound.tick()
+        if (snapshot.status != RoundStatus.ACTIVE) {
+            roundTimer.stop()
+            return
+        }
         updateTimerDisplay(snapshot)
         if (snapshot.outOfTime) {
             roundTimer.stop()
-            setPuzzleStatus("Time's up. Keep solving; click Hint for help.")
+            setPuzzleStatus("Time's up. Keep solving for practice; no more move points this puzzle.")
         }
     }
 
     private fun updateTimerDisplay(snapshot: RoundSnapshot) {
-        val tenths = (snapshot.remainingMillis / 100L).toInt().coerceIn(0, timerBar.maximum)
+        // Round up so the visible timer never reads 0.0 while moves can still score.
+        val tenths = ((snapshot.remainingMillis + 99L) / 100L).toInt().coerceIn(0, timerBar.maximum)
         timerBar.value = tenths
-        timerBar.string = "${tenths / 10}.${tenths % 10} s"
+        timerBar.string = if (snapshot.outOfTime) "0.0 s · expired" else "${tenths / 10}.${tenths % 10} s"
+        roundScorePanel.update(snapshot)
+        if (snapshot.outOfTime) roundTimer.stop()
     }
 
     private fun finishAttempt(snapshot: RoundSnapshot, message: String) {
@@ -1001,7 +1020,7 @@ private class ChessBlitzWindow(
         updateTimerDisplay(snapshot)
         timerSettings.isEnabled = true
         hintButton.isEnabled = false
-        hintButton.text = "Hint"
+        hintButton.text = "Hint (−5)"
         roundButton.text = if (snapshot.index < snapshot.total) "Next puzzle" else "Finish round"
         roundButton.isEnabled = true
     }
@@ -1034,7 +1053,8 @@ private class ChessBlitzWindow(
     private fun showRoundComplete(snapshot: RoundSnapshot) {
         roundTimer.stop()
         puzzleTitle.text = "Round complete"
-        setPuzzleStatus("You finished all ${snapshot.total} puzzles.")
+        setPuzzleStatus("You finished all ${snapshot.total} puzzles. Final score: ${snapshot.roundPoints} points.")
+        roundScorePanel.update(snapshot)
         contextLabel.text = "Start another round to replay your saved puzzles."
         resetDefenseReview()
         openGameButton.isVisible = false
