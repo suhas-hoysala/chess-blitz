@@ -24,6 +24,10 @@ class PuzzleDatabaseBuilderTest {
         assertFails { PuzzleBuildOptions.parse(arrayOf("--samples", "0")) }
         assertFails { PuzzleBuildOptions.parse(arrayOf("--usernames", "")) }
         assertFails { PuzzleBuildOptions.parse(arrayOf("--bogus", "1")) }
+        assertTrue(PuzzleBuildOptions.parse(arrayOf("--repair-replay")).repairReplay)
+        assertEquals(PuzzleBuildOptions(target = 500, repairReplay = true),
+            PuzzleBuildOptions.parse(arrayOf("--repair-replay", "--target", "500")))
+        assertFails { PuzzleBuildOptions.parse(arrayOf("--repair-replay", "--repair-replay")) }
     }
 
     @Test fun `build scans both players persists puzzles and resumes without importing already analyzed games`() {
@@ -182,6 +186,72 @@ class PuzzleDatabaseBuilderTest {
         assertEquals(slow.pgn, repo.loadGamePgn(slow.id))
         assertEquals(emptySet(), repo.testedConditions(slow.id))
         assertEquals(listOf(slow.id), repo.loadPendingGames().map(ChessGame::id))
+    }
+
+    @Test fun `opt in replay repair requeues only mismatched saved games and resumes from the retained PGN`() {
+        val repo = GameAnalysisRepository(directory)
+        val fen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"
+        val pgn = "[SetUp \"1\"]\n[FEN \"$fen\"]\n\n1. O-O *"
+        val bad = game("bad-castle").copy(pgn = pgn)
+        val good = game("good-castle").copy(pgn = pgn)
+        val unreplayable = game("invalid-castle").copy(pgn = pgn.replace("O-O *", "O-O Bogus *"))
+        val required = setOf(PuzzleCondition.FORK)
+        fun stored(game: ChessGame, move: String): GameAnalysisResult {
+            val record = PositionAnalysisRecord(game.id, 0, fen, move, 0.0, 0.0, move,
+                emptyList(), null, null, null, null, 0)
+            val puzzle = Puzzle("${game.id}|0|FORK", game.id, fen, "e1g1", PuzzleKind.FORK,
+                0, game.endTime, "Won", "bob", game.url, "Historical test fixture", originalMove = move)
+            return GameAnalysisResult(game, "alice", listOf(record), listOf(puzzle), required)
+        }
+        repo.save(stored(bad, "h1g1"))
+        repo.save(stored(good, "e1g1"))
+        repo.save(stored(unreplayable, "h1g1"))
+        val logs = mutableListOf<String>()
+        assertEquals(1, repo.repairCastlingReplay(logs::add))
+        assertTrue(logs.any { it.contains("bad-castle") && it.contains("ply 1") })
+        assertTrue(logs.any { it.contains("invalid-castle") && it.contains("left untouched") })
+        assertEquals(bad.pgn, repo.loadGamePgn(bad.id))
+        assertEquals(0, repo.countPositions(bad.id))
+        assertEquals(0, repo.countPuzzles(bad.id))
+        assertEquals(emptySet(), repo.testedConditions(bad.id))
+        for (unchanged in listOf(good, unreplayable)) {
+            assertEquals(1, repo.countPositions(unchanged.id))
+            assertEquals(1, repo.countPuzzles(unchanged.id))
+            assertEquals(required, repo.testedConditions(unchanged.id))
+        }
+        assertEquals(0, repo.repairCastlingReplay())
+        val analyzed = mutableListOf<String>()
+        val builder = PuzzleDatabaseBuilder(repo, { _, _ -> emptySequence() },
+            { source, player, conditions ->
+                analyzed += source.id
+                assertEquals(bad.id, source.id)
+                val result = PuzzleAnalyzer(object : AnalysisEngine {
+                    override fun analyze(fen: String, depth: Int): EngineResult = error("No engine needed")
+                }).analyzeBothPlayers(source, player, conditions)
+                assertEquals("e1g1", result.positions.single().playedMove)
+                result
+            },
+            requiredConditions = required,
+        )
+        val result = builder.build(PuzzleBuildOptions(repairReplay = true), listOf("alice"), emptyList(), 42)
+        assertTrue(result.complete)
+        assertEquals(listOf(bad.id), analyzed)
+        assertEquals(required, repo.testedConditions(bad.id))
+        assertEquals(1, repo.countPositions(bad.id))
+    }
+
+    @Test fun `unsupported variant cached games are skipped without marking tested or reporting import failure`() {
+        val repo = GameAnalysisRepository(directory)
+        val variation = game("variant").copy(pgn = "[Variant \"Chess960\"]\n1. e4 *")
+        val logs = mutableListOf<String>()
+        val result = PuzzleDatabaseBuilder(repo, { _, _ -> sequenceOf(listOf(variation)) },
+            { _, _, _ -> error("A nonstandard game must not reach the engine") },
+            log = logs::add,
+        ).build(PuzzleBuildOptions(), listOf("alice"), listOf(variation), 42)
+        assertTrue(result.complete)
+        assertEquals(0, result.analyzed)
+        assertEquals(emptySet(), repo.testedConditions(variation.id))
+        assertTrue(logs.any { it.contains("Skipping unsupported chess variant") })
     }
 
     private fun game(id: String) = ChessGame(

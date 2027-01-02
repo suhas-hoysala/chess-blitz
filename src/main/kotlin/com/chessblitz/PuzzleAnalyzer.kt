@@ -26,9 +26,9 @@ class PuzzleAnalyzer(
         val puzzles = mutableListOf<Puzzle>()
         val tested = mutableSetOf<PuzzleCondition>()
         if (legacy.isNotEmpty()) {
-            val first = analyzeGameDetailed(game, username, legacy)
+            val first = analyzeGameDetailed(game, username, legacy, allPositions)
             val opponent = if (game.white.equals(username, true)) game.black else game.white
-            val second = if (opponent.equals(username, true)) null else analyzeGameDetailed(game, opponent, legacy)
+            val second = if (opponent.equals(username, true)) null else analyzeGameDetailed(game, opponent, legacy, allPositions)
             (first.positions + second?.positions.orEmpty()).forEach { records[it.ply] = it }
             puzzles += first.puzzles + second?.puzzles.orEmpty()
             if (records.keys == allPositions.mapTo(mutableSetOf(), GamePosition::ply)) {
@@ -73,8 +73,11 @@ class PuzzleAnalyzer(
 
     fun analyzeGameDetailed(
         game: ChessGame, username: String, conditions: Set<PuzzleCondition> = PuzzleCondition.legacy,
+    ): GameAnalysisResult = analyzeGameDetailed(game, username, conditions, PgnPositions.positions(game.pgn, strict = true))
+
+    private fun analyzeGameDetailed(
+        game: ChessGame, username: String, conditions: Set<PuzzleCondition>, positions: List<GamePosition>,
     ): GameAnalysisResult {
-        val positions = PgnPositions.positions(game.pgn)
         val userIsWhite = game.white.equals(username, ignoreCase = true)
         val userIsBlack = game.black.equals(username, ignoreCase = true)
         if (positions.isEmpty() || (!userIsWhite && !userIsBlack)) {

@@ -52,7 +52,9 @@ class ChessComClient(
     private fun parseGame(node: JsonNode): ChessGame? {
         val pgn = node.path("pgn").asText("")
         val url = node.path("url").asText("")
-        if (pgn.isBlank() || url.isBlank()) return null
+        val rules = node.path("rules").asText("")
+        if (pgn.isBlank() || url.isBlank() || (rules.isNotBlank() && !rules.equals("chess", true)) ||
+            !PgnPositions.isStandardChess(pgn)) return null
         val white = node.path("white").path("username").asText("White")
         val black = node.path("black").path("username").asText("Black")
         return ChessGame(

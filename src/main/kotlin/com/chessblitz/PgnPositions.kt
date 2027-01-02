@@ -5,6 +5,8 @@ import com.chessblitz.domain.PgnReplay
 class InvalidGamePgnException(cause: RuntimeException) : IllegalArgumentException(cause.message, cause)
 
 object PgnPositions {
+    fun isStandardChess(pgn: String): Boolean = PgnReplay.isStandardChess(pgn)
+
     fun positions(pgn: String, strict: Boolean = false): List<GamePosition> {
         val positions = try {
             if (strict) PgnReplay.positionsStrict(pgn) else PgnReplay.positions(pgn)

@@ -250,6 +250,86 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
         }
     }
 
+    /**
+     * Opt-in repair of historical analyses produced by the old castling decoder.
+     * Compare persisted positions with a complete corrected replay before removing
+     * any derived rows. Keep the original PGN and every unaffected game.
+     */
+    @Synchronized
+    internal fun repairCastlingReplay(log: (String) -> Unit = {}): Int = connection().use { connection ->
+        val candidates = connection.createStatement().use { statement ->
+            statement.executeQuery(
+                """SELECT g.game_id FROM source_games g
+                   WHERE (g.pgn LIKE '%O-O%' OR g.pgn LIKE '%0-0%')
+                     AND EXISTS (SELECT 1 FROM position_analysis a WHERE a.game_id = g.game_id)""",
+            ).use { rows -> buildList { while (rows.next()) add(rows.getString(1)) } }
+        }
+        log("Checking ${candidates.size} stored games with castling notation for replay mismatches.")
+        connection.autoCommit = false
+        var repaired = 0
+        var couldNotVerify = 0
+        try {
+            for (id in candidates) {
+                // The same source-row lock used by save() protects this game's derived rows.
+                val pgn = connection.prepareStatement("SELECT pgn FROM source_games WHERE game_id = ? FOR UPDATE").use {
+                    it.setString(1, id)
+                    it.executeQuery().use { rows -> if (rows.next()) rows.getString(1) else null }
+                }
+                val corrected = try {
+                    pgn?.let { PgnPositions.positions(it, strict = true) }?.takeIf { it.isNotEmpty() }
+                } catch (e: InvalidGamePgnException) {
+                    log("Could not verify stored game $id; left untouched: ${e.message}")
+                    null
+                }
+                if (corrected == null) {
+                    couldNotVerify++
+                    connection.commit()
+                    continue
+                }
+                val expected = corrected.associateBy(GamePosition::ply)
+                val differingPly = connection.prepareStatement(
+                    "SELECT ply, fen, played_move FROM position_analysis WHERE game_id = ? ORDER BY ply",
+                ).use {
+                    it.setString(1, id)
+                    it.executeQuery().use { rows ->
+                        var first: Int? = null
+                        while (rows.next() && first == null) {
+                            val ply = rows.getInt("ply")
+                            val position = expected[ply]
+                            if (position == null || position.fen != rows.getString("fen") ||
+                                position.moveUci != rows.getString("played_move")) first = ply
+                        }
+                        first
+                    }
+                }
+                if (differingPly != null) {
+                    for (table in listOf("puzzle_insights", "generated_puzzles", "position_analysis")) {
+                        connection.prepareStatement("DELETE FROM $table WHERE game_id = ?").use {
+                            it.setString(1, id)
+                            it.executeUpdate()
+                        }
+                    }
+                    connection.prepareStatement("UPDATE source_games SET tested_conditions = '' WHERE game_id = ?").use {
+                        it.setString(1, id)
+                        it.executeUpdate()
+                    }
+                }
+                connection.commit()
+                if (differingPly != null) {
+                    repaired++
+                    log("Requeued $id: stored replay differs at ply ${differingPly + 1}. Source PGN retained; regenerate its derived data.")
+                }
+            }
+        } catch (e: Exception) {
+            connection.rollback()
+            throw e
+        } finally {
+            connection.autoCommit = true
+        }
+        log("Replay audit finished: $repaired games requeued, $couldNotVerify could not be verified and were left untouched.")
+        repaired
+    }
+
     @Synchronized
     fun countPositions(gameId: String): Int =
         connection().use { connection ->
