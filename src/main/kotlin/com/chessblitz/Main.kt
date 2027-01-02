@@ -230,8 +230,11 @@ private class ChessBlitzWindow(
                     val (repo, catalog) = get()
                     analysisRepository = repo
                     val (puzzles, analyzed, pendingGames) = catalog
+                    // The database is authoritative for its own games. Don't resurrect
+                    // stale cached puzzles that were deliberately requeued for repair.
+                    val databaseGameIds = analyzed + pendingGames.map(ChessGame::id)
                     this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(
-                        puzzles = (puzzles + this@ChessBlitzWindow.state.puzzles).distinctBy(Puzzle::id),
+                        puzzles = (puzzles + this@ChessBlitzWindow.state.puzzles.filterNot { it.gameId in databaseGameIds }).distinctBy(Puzzle::id),
                         games = (this@ChessBlitzWindow.state.games + pendingGames).distinctBy(ChessGame::id),
                         analyzedGameIds = analyzed)
                     persist()
@@ -730,7 +733,7 @@ private class ChessBlitzWindow(
             return
         }
         val sources = (state.preferredUsernames + config.defaultSources).distinct()
-        val pending = state.games.filterNot { it.id in state.analyzedGameIds }
+        val pending = state.games.filter { it.id !in state.analyzedGameIds && PgnPositions.isStandardChess(it.pgn) }
             .map { game -> game to (PuzzleSources.playerFor(game, sources) ?: game.white) }
         val due = sources.filter { now >= (nextImportAttemptAt[it] ?: 0L) }
             .firstOrNull { source ->

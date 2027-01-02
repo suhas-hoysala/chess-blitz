@@ -35,7 +35,10 @@ class ChessComClientTest {
                                 "black" to mapOf("username" to "bob", "result" to "checkmated", "rating" to 1700),
                                 "time_class" to "blitz",
                             )
-                        },
+                        } + listOf(
+                            mapOf("url" to "https://www.chess.com/game/variant-1", "pgn" to pgn, "rules" to "chess960"),
+                            mapOf("url" to "https://www.chess.com/game/variant-2", "pgn" to "[Variant \"Chess960\"]\n$pgn"),
+                        ),
                     ),
                 )
                 else -> """{}"""

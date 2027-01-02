@@ -6,17 +6,23 @@ internal data class PuzzleBuildOptions(
     val target: Int? = null,
     val usernames: List<String>? = null,
     val samples: Int = 1,
+    val repairReplay: Boolean = false,
 ) {
     companion object {
         fun parse(args: Array<String>): PuzzleBuildOptions {
             var target: Int? = null
             var usernames: List<String>? = null
             var samples = 1
+            var repairReplay = false
             val seen = mutableSetOf<String>()
             var index = 0
             while (index < args.size) {
                 val option = args[index++]
                 require(seen.add(option)) { "Repeated option: $option" }
+                if (option == "--repair-replay") {
+                    repairReplay = true
+                    continue
+                }
                 require(option in listOf("--target", "--usernames", "--samples")) { "Unknown option: $option" }
                 val value = args.getOrNull(index++) ?: error("Missing value for $option")
                 when (option) {
@@ -29,7 +35,7 @@ internal data class PuzzleBuildOptions(
                         ?: error("--samples must be a positive integer")
                 }
             }
-            return PuzzleBuildOptions(target, usernames, samples)
+            return PuzzleBuildOptions(target, usernames, samples, repairReplay)
         }
     }
 }
@@ -56,6 +62,7 @@ internal class PuzzleDatabaseBuilder(
         cachedGames: List<ChessGame>,
         seed: Long,
     ): PuzzleBuildResult {
+        if (options.repairReplay) repository.repairCastlingReplay(log)
         var verified = repository.countVerifiedPuzzles()
         var analyzed = 0
         var archivesComplete = true
@@ -71,6 +78,10 @@ internal class PuzzleDatabaseBuilder(
             for (game in games) {
                 if (targetReached()) return
                 if (game.id in completed || !attempted.add(game.id)) continue
+                if (!PgnPositions.isStandardChess(game.pgn)) {
+                    log("Skipping unsupported chess variant: ${game.id} (standard chess only).")
+                    continue
+                }
                 val missing = requiredConditions - repository.testedConditions(game.id)
                 if (missing.isEmpty()) { completed.add(game.id); continue }
                 val player = PuzzleSources.playerFor(game, sources) ?: game.white
@@ -148,6 +159,7 @@ private const val USAGE = """Usage: ./gradlew buildPuzzleDatabase --args="--user
   --target     Optional total verified puzzles (default: all available games)
   --usernames  Comma-separated public game sources (default: saved tags and PUZZLE_SOURCE_USERNAMES)
   --samples    Archive passes (default: 1)
+  --repair-replay  Opt-in audit of saved castling games; requeue only proven replay mismatches
 Uses the app's .env and environment variables to select H2 or PostgreSQL.
 Set ARCHIVES_TO_IMPORT=all (default) to scan every available monthly archive.
 STOCKFISH_TIMEOUT_SECONDS (default 90) controls the first search watchdog; a fresh engine retries once at double that budget.
