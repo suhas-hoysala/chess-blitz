@@ -37,10 +37,10 @@ class PuzzleDatabaseBuilderTest {
         assertTrue(first.complete)
         assertEquals(1, first.analyzed)
         assertEquals(PgnPositions.positions(game.pgn).size, repo.countPositions(game.id))
-        assertEquals(1, repo.countVerifiedPuzzles())
-        assertEquals(PuzzleKind.FOUND_MATE, repo.loadPuzzles().single().kind)
+        assertEquals(2, repo.countVerifiedPuzzles())
+        assertEquals(setOf(PuzzleKind.FOUND_MATE, PuzzleKind.AVOID_MATE), repo.loadPuzzles().map(Puzzle::kind).toSet())
 
-        val resumed = builder.build(PuzzleBuildOptions(1), listOf("alice"), emptyList(), 42)
+        val resumed = builder.build(PuzzleBuildOptions(2), listOf("alice"), emptyList(), 42)
         assertTrue(resumed.complete)
         assertEquals(0, resumed.analyzed)
 
@@ -54,11 +54,11 @@ class PuzzleDatabaseBuilderTest {
                 analyze(sourceGame, user)
             },
         )
-        val second = secondBuilder.build(PuzzleBuildOptions(2), listOf("alice"), listOf(game), 42)
+        val second = secondBuilder.build(PuzzleBuildOptions(3), listOf("alice"), listOf(game), 42)
         assertTrue(second.complete)
         assertEquals(1, second.analyzed)
         assertEquals(listOf("alice" to 42L), calls)
-        assertEquals(2, repo.countVerifiedPuzzles())
+        assertEquals(4, repo.countVerifiedPuzzles())
     }
 
     @Test fun `unreachable target retains committed games and attempts another source`() {
@@ -73,11 +73,11 @@ class PuzzleDatabaseBuilderTest {
             },
             analyzeGame = ::analyze,
         )
-        val result = builder.build(PuzzleBuildOptions(2, samples = 2), listOf("unavailable", "alice"), emptyList(), 7)
+        val result = builder.build(PuzzleBuildOptions(3, samples = 2), listOf("unavailable", "alice"), emptyList(), 7)
         assertFalse(result.complete)
         assertEquals(1, result.analyzed)
         assertEquals(listOf("unavailable" to 7L, "alice" to 7L, "unavailable" to 8L, "alice" to 8L), calls)
-        assertEquals(1, GameAnalysisRepository(directory).countVerifiedPuzzles())
+        assertEquals(2, GameAnalysisRepository(directory).countVerifiedPuzzles())
     }
 
     @Test fun `unlimited default continues across batches and sources beyond a round size`() {
@@ -93,16 +93,16 @@ class PuzzleDatabaseBuilderTest {
             analyzeGame = ::analyze,
         ).build(PuzzleBuildOptions(), listOf("alice", "bob"), emptyList(), 42)
         assertTrue(result.complete)
-        assertEquals(24, result.verified)
+        assertEquals(48, result.verified)
         assertEquals(24, result.analyzed)
         assertEquals(listOf("alice", "bob"), calls)
-        assertEquals(24, repo.loadPuzzles().size)
+        assertEquals(48, repo.loadPuzzles().size)
     }
 
     @Test fun `catalog loading works past the old 5000 puzzle ceiling`() {
         val repo = GameAnalysisRepository(directory)
         val result = analyze(game("large"), "alice")
-        val puzzle = result.puzzles.single()
+        val puzzle = result.puzzles.single { it.kind == PuzzleKind.FOUND_MATE }
         val position = result.positions.single { it.ply == puzzle.ply }.copy(insightKind = null)
         // Distinct database plies/IDs reproduce the former listing boundary without
         // needing thousands of separate transactions or live archive downloads.

@@ -51,6 +51,7 @@ class PuzzleRoundSession(
                 puzzle.solutionUci,
                 puzzle.kind.name,
                 puzzle.solutionLine,
+                puzzle.goodMoves.ifEmpty { listOf(puzzle.solutionUci) },
             )
         }).toAppSnapshot()
     }

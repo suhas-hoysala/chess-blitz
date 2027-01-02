@@ -50,6 +50,14 @@ test('catalog returns preferred game and compatible JSON', {
       (puzzle_id,game_id,ply,fen,solution_uci,solution_line,mate_in,puzzle_kind,played_at,result,opponent,game_url,explanation)
       VALUES (${id + '|7|FOUND_MATE'},${id},7,${fen},'h5f7','h5f7',1,'FOUND_MATE',1700000000,'Won','opponent',
         'https://www.chess.com/game/test','Verified mate in one')`;
+    const defenseFen = 'rnbqkbnr/pppp1ppp/8/4p3/8/5P2/PPPPP1PP/RNBQKBNR w KQkq e6 0 2';
+    await sql`INSERT INTO chessblitz.position_analysis
+      (game_id,ply,fen,played_move,move_signal_weight,candidate_selection_weight,shallow_best_move,shallow_principal_variation,evaluation_swing_cp)
+      VALUES (${id},8,${defenseFen},'g2g4',1,1,'e2e4','e2e4',0)`;
+    await sql`INSERT INTO chessblitz.generated_puzzles
+      (puzzle_id,game_id,ply,fen,solution_uci,solution_line,mate_in,puzzle_kind,played_at,result,opponent,game_url,explanation)
+      VALUES (${id + '|8|AVOID_MATE'},${id},8,${defenseFen},'e2e4','e2e4',NULL,'AVOID_MATE',1700000000,'Lost','opponent',
+        'https://www.chess.com/game/test','Prevent immediate mate')`;
     const response = await request('GET', { usernames: user, limit: '1' });
     assert.equal(response.status, 200);
     assert.equal(response.body.puzzles[0].whitePlayer, user);
@@ -61,6 +69,12 @@ test('catalog returns preferred game and compatible JSON', {
     const next = await request('GET', { usernames: user, limit: '1', cursor: response.body.nextCursor });
     assert.equal(next.status, 200);
     assert.equal(next.body.puzzles[0].id, id + '|7|FOUND_MATE');
+    const defense = await request('GET', { usernames: user, limit: '1', cursor: next.body.nextCursor });
+    assert.equal(defense.status, 200);
+    assert.equal(defense.body.puzzles[0].kind, 'AVOID_MATE');
+    assert.equal(defense.body.puzzles[0].originalMove, 'g2g4');
+    assert.equal(defense.body.puzzles[0].mateIn, null);
+    assert.deepEqual(defense.body.puzzles[0].solutionLine, ['e2e4']);
     assert.equal((await request('GET', { limit: '1' })).status, 200);
   } finally {
     await sql`DELETE FROM chessblitz.source_games WHERE game_id = ${id}`;

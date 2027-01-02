@@ -33,8 +33,14 @@ object PuzzleSources {
         val tags = listOfNotNull(white, black).filter { player -> names.any { player.equals(it, true) } }
         if (tags.isEmpty() || white == null || black == null) return null
         val mover = if (puzzle.sideToPlay == "White") white else black
-        val outcome = if (puzzle.kind == PuzzleKind.FOUND_MATE) "found the forced mate" else "missed the forced mate"
-        val defended = if (tags.none { it.equals(mover, true) }) "${tags.joinToString(", ")} was on the defending side. " else ""
+        val outcome = when (puzzle.kind) {
+            PuzzleKind.FOUND_MATE -> "found the forced mate"
+            PuzzleKind.MISSED_MATE -> "missed the forced mate"
+            PuzzleKind.AVOID_MATE -> "played a move allowing immediate checkmate"
+            PuzzleKind.AVOID_STALEMATE -> "played a move causing stalemate"
+        }
+        val otherRole = if (puzzle.kind == PuzzleKind.AVOID_MATE) "attacking" else "defending"
+        val defended = if (tags.none { it.equals(mover, true) }) "${tags.joinToString(", ")} was on the $otherRole side. " else ""
         return "$white vs $black · ${puzzle.timeClass ?: game?.timeClass ?: "game"}. " +
             defended + "$mover $outcome in the original game."
     }

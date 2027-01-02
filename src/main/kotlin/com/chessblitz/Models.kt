@@ -38,6 +38,21 @@ data class Puzzle(
     val timeClass: String? = null,
     val originalMove: String? = null,
 ) {
+    /** Derived from the saved FEN and played move, so every valid defense is available
+     * even in offline/remote catalogs without a separate answer-list database column. */
+    @get:JsonIgnore
+    val goodMoves: List<String> by lazy {
+        if (kind == PuzzleKind.AVOID_MATE) DefensePuzzleVerifier.safeMoves(fen, originalMove)
+        else listOf(solutionUci)
+    }
+
+    @get:JsonIgnore
+    val verified: Boolean by lazy {
+        if (kind == PuzzleKind.AVOID_MATE) {
+            mateIn == null && solutionLine == listOf(solutionUci) && goodMoves.any { it.equals(solutionUci, true) }
+        } else isVerifiedMatePuzzle()
+    }
+
     @get:JsonIgnore
     val forcedMateIn: Int?
         get() = if (kind in setOf(PuzzleKind.MISSED_MATE, PuzzleKind.FOUND_MATE)) mateIn ?: (solutionLine.size + 1) / 2 else null
@@ -58,7 +73,7 @@ data class Puzzle(
 enum class PuzzleKind(val label: String) {
     MISSED_MATE("Missed forced mate"),
     FOUND_MATE("Found forced mate"),
-    AVOID_MATE("Avoid the mating blunder"),
+    AVOID_MATE("Prevent mate"),
     AVOID_STALEMATE("Avoid stalemate"),
 }
 
@@ -73,6 +88,8 @@ data class PersistentState(
     val puzzleRulesVersion: Int = 3,
     val preferredUsernames: List<String> = emptyList(),
     val sourceImportTimes: Map<String, Long> = emptyMap(),
+    val roundSeed: Long? = null,
+    val excludedPuzzleTypes: Set<PuzzleFilter> = emptySet(),
 )
 
 data class EngineResult(

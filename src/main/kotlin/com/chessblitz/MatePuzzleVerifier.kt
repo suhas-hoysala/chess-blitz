@@ -12,11 +12,13 @@ fun Puzzle.isVerifiedMatePuzzle(): Boolean {
         solutionLine.firstOrNull()?.let { it.equals(solutionUci, ignoreCase = true) } == true
 }
 
+fun Puzzle.isVerifiedPuzzle(): Boolean = verified
+
 object PuzzleReadiness {
     const val MINIMUM_PUZZLES = 10
 
     fun verifiedCount(puzzles: List<Puzzle>): Int =
-        puzzles.filter(Puzzle::isVerifiedMatePuzzle).distinctBy(Puzzle::id).size
+        puzzles.filter(Puzzle::isVerifiedPuzzle).distinctBy(Puzzle::id).size
 
     fun isReady(puzzles: List<Puzzle>): Boolean = verifiedCount(puzzles) >= MINIMUM_PUZZLES
 }

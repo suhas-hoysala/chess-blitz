@@ -31,6 +31,7 @@ class PuzzleSearchRunner(
         val analyzedIds = mutableSetOf<String>()
         val failures = mutableListOf<String>()
         val pending = games.filterNot { it.id in alreadyAnalyzedGameIds }
+            .sortedBy(ChessGame::id)
             .shuffled(java.util.Random(samplingSeed xor username.hashCode().toLong()))
 
         for ((index, game) in pending.withIndex()) {

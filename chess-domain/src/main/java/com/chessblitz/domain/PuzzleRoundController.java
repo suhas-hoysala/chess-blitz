@@ -9,13 +9,18 @@ public final class PuzzleRoundController {
     public enum Status { IDLE, ACTIVE, SOLVED, FAILED, TIMED_OUT, EMPTY, COMPLETE }
     public enum HintStage { NONE, PIECE, MOVE }
 
-    public record PuzzleSpec(String id, String fen, String solutionUci, String kind, List<String> solutionLine) {
+    public record PuzzleSpec(String id, String fen, String solutionUci, String kind, List<String> solutionLine,
+                             List<String> acceptedMoves) {
+        public PuzzleSpec(String id, String fen, String solutionUci, String kind, List<String> solutionLine) {
+            this(id, fen, solutionUci, kind, solutionLine, List.of(solutionUci));
+        }
         public PuzzleSpec {
             Objects.requireNonNull(id, "id");
             Objects.requireNonNull(fen, "fen");
             Objects.requireNonNull(solutionUci, "solutionUci");
             Objects.requireNonNull(kind, "kind");
             solutionLine = List.copyOf(solutionLine);
+            acceptedMoves = List.copyOf(acceptedMoves);
         }
     }
 
@@ -45,6 +50,7 @@ public final class PuzzleRoundController {
     private ChessPosition currentPosition;
     private String playerSide;
     private int moveIndex;
+    private String lastPlayedMove;
 
     public PuzzleRoundController(int perMoveSeconds) {
         this(perMoveSeconds, System::nanoTime);
@@ -87,10 +93,13 @@ public final class PuzzleRoundController {
         boolean legal = board.legalMoves().stream().anyMatch(move -> sameMove(move.uci(), uci));
         if (!legal) return snapshot(false, null);
 
-        boolean correct = sameMove(uci, expected);
+        boolean correct = puzzle.kind().equals("AVOID_MATE")
+                ? puzzle.acceptedMoves().stream().anyMatch(move -> sameMove(move, uci))
+                : sameMove(uci, expected);
         if (!correct) return snapshot(true, false);
         if (!board.play(uci)) return snapshot(false, null);
         moveIndex++;
+        lastPlayedMove = uci.toLowerCase(java.util.Locale.ROOT);
         if (!puzzle.kind().equals("MISSED_MATE") && !puzzle.kind().equals("FOUND_MATE")) {
             status = Status.SOLVED;
         } else {
@@ -98,6 +107,7 @@ public final class PuzzleRoundController {
             while (!board.isCheckmate() && !board.isStalemate() && !board.sideToMove().equals(solvingSide)) {
                 String opponentMove = expectedMove(puzzle);
                 if (opponentMove == null || !board.play(opponentMove)) break;
+                lastPlayedMove = opponentMove;
                 moveIndex++;
             }
             if (board.isCheckmate() && !board.sideToMove().equals(solvingSide)) status = Status.SOLVED;
@@ -168,7 +178,7 @@ public final class PuzzleRoundController {
                 outOfTime,
                 currentPosition == null ? null : currentPosition.fen(),
                 puzzle == null ? null : expectedMove(puzzle),
-                puzzle == null || moveIndex <= 0 ? null : puzzle.solutionLine().get(moveIndex - 1)
+                puzzle == null ? null : lastPlayedMove
         );
     }
 
@@ -178,6 +188,7 @@ public final class PuzzleRoundController {
         currentPosition = ChessPosition.fromFen(puzzle.fen());
         playerSide = currentPosition.sideToMove();
         moveIndex = 0;
+        lastPlayedMove = null;
         if (puzzle.solutionLine().isEmpty()) throw new IllegalArgumentException("Puzzle solution line cannot be empty.");
         if (!sameMove(puzzle.solutionLine().get(0), puzzle.solutionUci())) {
             throw new IllegalArgumentException("Puzzle solution line must begin with the primary solution move.");

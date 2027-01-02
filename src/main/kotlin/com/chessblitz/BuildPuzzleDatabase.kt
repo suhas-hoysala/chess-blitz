@@ -74,7 +74,7 @@ internal class PuzzleDatabaseBuilder(
                     log("Skipping game without analyzable positions.")
                     continue
                 }
-                val newPuzzles = analysis.puzzles.filter(Puzzle::isVerifiedMatePuzzle).distinctBy(Puzzle::id)
+                val newPuzzles = analysis.puzzles.filter(Puzzle::isVerifiedPuzzle).distinctBy(Puzzle::id)
                 repository.save(analysis.copy(puzzles = newPuzzles))
                 completed.add(game.id)
                 verified += newPuzzles.size
@@ -83,7 +83,7 @@ internal class PuzzleDatabaseBuilder(
             }
         }
 
-        scan(cachedGames)
+        scan(cachedGames.sortedBy(ChessGame::id).shuffled(java.util.Random(seed)))
         for (sample in 0 until options.samples) {
             for (source in sources) {
                 if (targetReached()) return result()
@@ -120,7 +120,7 @@ internal class PuzzleDatabaseBuilder(
 }
 
 private const val USAGE = """Usage: ./gradlew buildPuzzleDatabase --args="--usernames hikaru,gothamchess"
-  --target     Optional total verified mate puzzles (default: all available games)
+  --target     Optional total verified puzzles (default: all available games)
   --usernames  Comma-separated public game sources (default: saved tags and PUZZLE_SOURCE_USERNAMES)
   --samples    Archive passes (default: 1)
 Uses the app's .env and environment variables to select H2 or PostgreSQL.
