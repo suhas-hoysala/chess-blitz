@@ -26,7 +26,7 @@ class ChessComClientTest {
                     """{"archives":["http://127.0.0.1:${server.address.port}/archive"]}"""
                 "/archive" -> ObjectMapper().writeValueAsString(
                     mapOf(
-                        "games" to (1..3).map { index ->
+                        "games" to (1..151).map { index ->
                             mapOf(
                                 "url" to "https://www.chess.com/game/$index",
                                 "pgn" to pgn,
@@ -49,9 +49,9 @@ class ChessComClientTest {
                 requestIntervalMillis = 0,
                 apiBaseUrl = "http://127.0.0.1:${server.address.port}/pub",
             )
-            val imported = client.fetchSampledGames("alice", archiveCount = 1, seed = 41L)
+            val imported = client.fetchSampledGames("alice", archiveCount = null, seed = 41L)
 
-            assertEquals(3, imported.size)
+            assertEquals(151, imported.size)
             assertEquals("https://www.chess.com/game/1", imported.first().id)
             assertEquals("alice", imported.first().white)
             assertEquals(1680, imported.first().whiteRating)
@@ -67,7 +67,7 @@ class ChessComClientTest {
                         EngineResult("a8b8", centipawns = 0)
                     }
             }
-            val puzzles = imported.flatMap { PuzzleAnalyzer(engine).analyzeGame(it, "alice") }
+            val puzzles = imported.take(3).flatMap { PuzzleAnalyzer(engine).analyzeGame(it, "alice") }
 
             assertEquals(3, puzzles.size)
             assertEquals(3, puzzles.map(Puzzle::gameId).distinct().size)

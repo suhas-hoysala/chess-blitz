@@ -1,25 +1,19 @@
 package com.chessblitz
 
-import javax.swing.JTabbedPane
-
+/** A round can be started independently of how the desktop screen is presented. */
 class PuzzleRoundLauncher(
-    private val tabs: JTabbedPane,
     private val session: PuzzleRoundSession,
-    private val puzzleTabIndex: Int = 1,
+    private val showPlay: () -> Unit,
 ) {
-    init {
-        require(puzzleTabIndex in 0 until tabs.tabCount) { "Puzzle tab is not available." }
-    }
-
     fun start(puzzles: List<Puzzle>): RoundSnapshot {
         val snapshot = session.start(puzzles)
-        tabs.selectedIndex = puzzleTabIndex
+        showPlay()
         return snapshot
     }
 
     fun advance(): RoundSnapshot {
         val snapshot = session.advance()
-        tabs.selectedIndex = puzzleTabIndex
+        showPlay()
         return snapshot
     }
 }

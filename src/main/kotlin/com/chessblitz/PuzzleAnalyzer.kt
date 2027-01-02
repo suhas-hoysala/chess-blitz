@@ -4,7 +4,7 @@ import com.chessblitz.domain.ChessPosition
 
 class PuzzleAnalyzer(
     private val engine: AnalysisEngine,
-    private val maxPositionsPerGame: Int = 240,
+    private val maxPositionsPerGame: Int? = null,
     private val samplingSeed: Long = 20261129L,
     private val discoveryDepth: Int = 8,
     private val verificationDepth: Int = 14,
@@ -38,7 +38,7 @@ class PuzzleAnalyzer(
         val userSide = if (userIsWhite) "white" else "black"
         val userPositions = positions.asSequence()
             .filter { it.sideToMove == userSide }
-            .take(maxPositionsPerGame.coerceAtLeast(1))
+            .let { candidates -> maxPositionsPerGame?.let { candidates.take(it.coerceAtLeast(1)) } ?: candidates }
             .toList()
         val candidates = mutableListOf<CandidatePosition>()
         val recordsByPly = linkedMapOf<Int, PositionAnalysisRecord>()

@@ -114,19 +114,20 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
         }
 
     @Synchronized
-    fun loadPuzzles(limit: Int = 5000, preferredUsernames: List<String> = emptyList()): List<Puzzle> = connection().use { connection ->
+    fun loadPuzzles(limit: Int? = null, preferredUsernames: List<String> = emptyList()): List<Puzzle> = connection().use { connection ->
         val names = preferredUsernames.map(String::lowercase).distinct().take(20)
         val placeholders = names.joinToString(",") { "?" }
         val priority = if (names.isEmpty()) "" else
             "CASE WHEN LOWER(g.white) IN ($placeholders) OR LOWER(g.black) IN ($placeholders) THEN 0 ELSE 1 END,"
+        val limitClause = if (limit == null) "" else " LIMIT ?"
         connection.prepareStatement(
             """SELECT p.*, g.white, g.black, g.time_class, a.played_move
                FROM generated_puzzles p JOIN source_games g ON g.game_id = p.game_id
                JOIN position_analysis a ON a.game_id = p.game_id AND a.ply = p.ply
-               ORDER BY $priority p.played_at DESC, p.puzzle_id LIMIT ?""",
+               ORDER BY $priority p.played_at DESC, p.puzzle_id$limitClause""",
         ).use { statement ->
             (names + names).forEachIndexed { index, name -> statement.setString(index + 1, name) }
-            statement.setInt(names.size * 2 + 1, limit.coerceIn(1, 5000))
+            if (limit != null) statement.setInt(names.size * 2 + 1, limit.coerceAtLeast(1))
             statement.executeQuery().use { rows ->
                 buildList {
                     while (rows.next()) {

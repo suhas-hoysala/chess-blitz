@@ -24,7 +24,6 @@ import javax.swing.JOptionPane
 import javax.swing.JPanel
 import javax.swing.JProgressBar
 import javax.swing.JScrollPane
-import javax.swing.JTabbedPane
 import javax.swing.JTextField
 import javax.swing.JTextArea
 import javax.swing.SwingUtilities
@@ -66,21 +65,13 @@ private fun applyTheme() {
     val accent = Color(0x92, 0xC6, 0xAA)
     val font = javax.swing.plaf.FontUIResource("Dialog", Font.PLAIN, 14)
     ui.keys.toList().filter { ui[it] is javax.swing.plaf.FontUIResource }.forEach { ui[it] = font }
-    for (key in listOf("Panel.background", "TabbedPane.background", "ScrollPane.background", "Viewport.background")) ui[key] = bg
+    for (key in listOf("Panel.background", "ScrollPane.background", "Viewport.background")) ui[key] = bg
     for (key in listOf("Label.foreground", "CheckBox.foreground", "ComboBox.foreground", "TextField.foreground", "OptionPane.messageForeground")) ui[key] = text
     for (key in listOf("TextField.background", "ComboBox.background", "OptionPane.background", "CheckBox.background")) ui[key] = panel
     ui["TextField.caretForeground"] = text
     ui["TextField.selectionBackground"] = accent
     ui["TextField.selectionForeground"] = bg
     ui["TextField.border"] = BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(edge), BorderFactory.createEmptyBorder(10, 12, 10, 12))
-    ui["TabbedPane.selected"] = panel
-    ui["TabbedPane.contentBorderInsets"] = java.awt.Insets(0, 0, 0, 0)
-    ui["TabbedPane.tabInsets"] = java.awt.Insets(11, 20, 11, 20)
-    ui["TabbedPane.highlight"] = edge
-    ui["TabbedPane.light"] = edge
-    ui["TabbedPane.shadow"] = bg
-    ui["TabbedPane.darkShadow"] = bg
-    ui["TabbedPane.focus"] = accent
     ui["ProgressBar.selectionForeground"] = bg
     ui["ProgressBar.selectionBackground"] = text
 }
@@ -123,9 +114,14 @@ private class ChessBlitzWindow(
     private val progressArea = JTextArea()
     private val catalogCount = JLabel()
     private val catalogProgress = JProgressBar(0, PuzzleReadiness.MINIMUM_PUZZLES)
-    private val startButton = ChessButton("Start puzzle round", primary = true)
+    private val startButton = ChessButton("Play", primary = true)
 
     private val boardPanel = ChessBoardPanel()
+    private val reviewControls = PuzzleReviewControls { position ->
+        val puzzle = puzzleRound.snapshot().puzzle ?: return@PuzzleReviewControls
+        boardPanel.setPosition(position.fen, puzzle.sideToPlay == "Black", false) {}
+        boardPanel.setLastMove(position.lastMove)
+    }
     private val puzzleTitle = JLabel("Ready when you are")
     private val timerBar = JProgressBar()
     private val puzzleStatus = JLabel("Each puzzle gives you $secondsPerMove seconds for one move.")
@@ -136,7 +132,7 @@ private class ChessBlitzWindow(
     private val maintenanceTimer = Timer(15_000) { maintenanceTick() }
     private val puzzleRound = PuzzleRoundSession(secondsPerMove)
     private val timerSettings = JComboBox(TIMER_OPTIONS.toTypedArray())
-    private lateinit var tabbedPane: JTabbedPane
+    private lateinit var navigation: MenuNavigator
 
     fun show() {
         frame.defaultCloseOperation = JFrame.DISPOSE_ON_CLOSE
@@ -147,7 +143,7 @@ private class ChessBlitzWindow(
         frame.contentPane.background = BG
         frame.layout = BorderLayout(12, 12)
         frame.add(header(), BorderLayout.NORTH)
-        frame.add(tabs(), BorderLayout.CENTER)
+        frame.add(menuScreens(), BorderLayout.CENTER)
         frame.add(statusLabel.apply { foreground = MUTED; border = BorderFactory.createEmptyBorder(0, 16, 10, 16) }, BorderLayout.SOUTH)
         frame.addWindowListener(object : WindowAdapter() {
             override fun windowClosed(event: WindowEvent) {
@@ -174,7 +170,8 @@ private class ChessBlitzWindow(
         catalogProgress.value = count.coerceAtMost(PuzzleReadiness.MINIMUM_PUZZLES)
         catalogProgress.string = if (count >= PuzzleReadiness.MINIMUM_PUZZLES) "Ready to play"
             else "$count / ${PuzzleReadiness.MINIMUM_PUZZLES} ready"
-        startButton.isEnabled = count >= PuzzleReadiness.MINIMUM_PUZZLES
+        startButton.isEnabled = count >= PuzzleReadiness.MINIMUM_PUZZLES ||
+            puzzleRound.snapshot().status in setOf(RoundStatus.ACTIVE, RoundStatus.SOLVED, RoundStatus.FAILED)
         if (puzzleRound.snapshot().status in setOf(RoundStatus.IDLE, RoundStatus.EMPTY, RoundStatus.COMPLETE)) {
             roundButton.isEnabled = startButton.isEnabled
             hintButton.isEnabled = false
@@ -247,21 +244,32 @@ private class ChessBlitzWindow(
         }, BorderLayout.EAST)
     }
 
-    private fun tabs(): JTabbedPane {
-        javax.swing.UIManager.put("TabbedPane.background", BG)
-        javax.swing.UIManager.put("TabbedPane.selected", PANEL)
-        javax.swing.UIManager.put("TabbedPane.foreground", TEXT)
-        tabbedPane = JTabbedPane().apply {
-            addTab("Home", analysisTab())
-            addTab("Play", roundTab())
-            addTab("Settings", settingsTab())
+    private fun menuScreens(): MenuNavigator {
+        navigation = MenuNavigator().apply {
             background = BG
-            foreground = TEXT
+            register(MenuScreen.HOME, mainMenu())
+            register(MenuScreen.PLAY, screenWithBack("Play", roundScreen()))
+            register(MenuScreen.SETTINGS, screenWithBack("Settings", settingsScreen()))
+            register(MenuScreen.ACTIVITY, screenWithBack("Background activity", activityScreen()))
+            showScreen(MenuScreen.HOME)
         }
-        return tabbedPane
+        return navigation
     }
 
-    private fun settingsTab(): JPanel {
+    private fun screenWithBack(title: String, content: JPanel): JPanel = JPanel(BorderLayout(0, 0)).apply {
+        background = BG
+        add(JPanel(BorderLayout(14, 0)).apply {
+            background = BG
+            border = BorderFactory.createEmptyBorder(0, 18, 0, 18)
+            add(ChessButton("← Main menu").apply {
+                addActionListener { navigation.showScreen(MenuScreen.HOME) }
+            }, BorderLayout.WEST)
+            add(JLabel(title).apply { foreground = TEXT; font = Font("Dialog", Font.BOLD, 18) }, BorderLayout.CENTER)
+        }, BorderLayout.NORTH)
+        add(content, BorderLayout.CENTER)
+    }
+
+    private fun settingsScreen(): JPanel {
         val panel = JPanel(BorderLayout(12, 12)).apply {
             background = BG
             border = BorderFactory.createEmptyBorder(24, 24, 24, 24)
@@ -354,29 +362,49 @@ private class ChessBlitzWindow(
         return panel
     }
 
-    private fun analysisTab(): JPanel {
-        val panel = JPanel(BorderLayout(8, 8)).apply {
+    private fun mainMenu(): JPanel {
+        val panel = JPanel(java.awt.GridBagLayout()).apply {
             background = BG
             border = BorderFactory.createEmptyBorder(18, 18, 18, 18)
         }
-        val actions = JPanel(BorderLayout(16, 16)).apply {
+        val card = JPanel(BorderLayout(20, 20)).apply {
             background = PANEL
             border = BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(EDGE),
-                BorderFactory.createEmptyBorder(20, 20, 20, 20))
-            val title = JLabel("Train your tactics").apply { foreground = TEXT; font = Font("Dialog", Font.BOLD, 24) }
-            val summary = JPanel(BorderLayout(0, 8)).apply {
+                BorderFactory.createEmptyBorder(32, 36, 36, 36))
+            preferredSize = Dimension(480, 420)
+            val summary = JPanel(BorderLayout(0, 12)).apply {
                 background = PANEL
-                add(title, BorderLayout.NORTH)
+                add(JLabel("Train your tactics").apply {
+                    foreground = TEXT; font = Font("Dialog", Font.BOLD, 28)
+                }, BorderLayout.NORTH)
                 add(catalogCount.apply { foreground = MUTED; font = Font("Dialog", Font.BOLD, 15) }, BorderLayout.CENTER)
                 add(catalogProgress.apply {
                     isStringPainted = true; foreground = ACCENT; background = BG
-                    preferredSize = Dimension(220, 18)
+                    preferredSize = Dimension(320, 20)
                 }, BorderLayout.SOUTH)
             }
-            add(summary, BorderLayout.CENTER)
-            add(JPanel(java.awt.GridBagLayout()).apply { background = PANEL; add(startButton) }, BorderLayout.EAST)
+            add(summary, BorderLayout.NORTH)
+            val buttons = JPanel(java.awt.GridLayout(3, 1, 0, 12)).apply {
+                background = PANEL
+                startButton.font = Font("Dialog", Font.BOLD, 17)
+                startButton.addActionListener { beginRound() }
+                add(startButton)
+                add(ChessButton("Settings").apply {
+                    font = Font("Dialog", Font.BOLD, 17)
+                    addActionListener { navigation.showScreen(MenuScreen.SETTINGS) }
+                })
+                add(ChessButton("Background activity").apply {
+                    font = Font("Dialog", Font.BOLD, 17)
+                    addActionListener { navigation.showScreen(MenuScreen.ACTIVITY) }
+                })
+            }
+            add(buttons, BorderLayout.CENTER)
         }
-        startButton.addActionListener { beginRound() }
+        panel.add(card)
+        return panel
+    }
+
+    private fun activityScreen(): JPanel {
         progressArea.isEditable = false
         progressArea.lineWrap = true
         progressArea.wrapStyleWord = true
@@ -384,16 +412,13 @@ private class ChessBlitzWindow(
         progressArea.foreground = TEXT
         progressArea.font = Font("Monospaced", Font.PLAIN, 12)
         progressArea.margin = java.awt.Insets(12, 12, 12, 12)
-        val logPanel = JPanel(BorderLayout(6, 6)).apply {
+        return JPanel(BorderLayout()).apply {
             background = BG
-            add(JLabel("Background activity").apply { foreground = TEXT }, BorderLayout.NORTH)
+            border = BorderFactory.createEmptyBorder(18, 18, 18, 18)
             add(JScrollPane(progressArea).apply {
                 border = BorderFactory.createLineBorder(EDGE)
             }, BorderLayout.CENTER)
         }
-        panel.add(actions, BorderLayout.NORTH)
-        panel.add(logPanel, BorderLayout.CENTER)
-        return panel
     }
 
     private fun logProgress(message: String) {
@@ -444,7 +469,7 @@ private class ChessBlitzWindow(
             .execute()
     }
 
-    private fun roundTab(): JPanel {
+    private fun roundScreen(): JPanel {
         val panel = JPanel(BorderLayout(18, 12))
         panel.background = BG
         panel.border = BorderFactory.createEmptyBorder(18, 18, 18, 18)
@@ -453,7 +478,7 @@ private class ChessBlitzWindow(
             background = BG
             add(puzzleTitle.apply { foreground = TEXT; font = Font("Dialog", Font.BOLD, 18) }, BorderLayout.NORTH)
             add(boardPanel, BorderLayout.CENTER)
-            add(JLabel("Click a piece, then its destination square.").apply { foreground = MUTED }, BorderLayout.SOUTH)
+            add(reviewControls, BorderLayout.SOUTH)
         }
         timerBar.minimum = 0
         timerBar.maximum = secondsPerMove * 10
@@ -537,7 +562,7 @@ private class ChessBlitzWindow(
     }
 
     private fun maintenanceTick() {
-        if (!::tabbedPane.isInitialized || storageLoading) return
+        if (!::navigation.isInitialized || storageLoading) return
         val now = System.currentTimeMillis()
         if (config.puzzleApiUrl != null) {
             if (!apiLoading && now >= nextApiRefreshAt) refreshRemoteCatalog()
@@ -555,7 +580,7 @@ private class ChessBlitzWindow(
                 val last = state.sourceImportTimes[source] ?: 0L
                 last == 0L || now - last >= IMPORT_INTERVAL_MILLIS
             }
-        val needsBroaderSample = !PuzzleReadiness.isReady(state.puzzles) && pending.isEmpty()
+        val needsBroaderSample = config.archivesToImport != null && pending.isEmpty()
         val importSource = due ?: if (needsBroaderSample)
             sources.filter { now >= (nextImportAttemptAt[it] ?: 0L) }
                 .minByOrNull { state.sourceImportTimes[it] ?: 0L } else null
@@ -573,56 +598,60 @@ private class ChessBlitzWindow(
 
     private fun runBackgroundImport(username: String) {
         importWorkerRunning = true
-        statusLabel.text = "Quietly sampling public games in the background…"
-        logProgress("Importing sampled public archive games for @$username…")
-        object : SwingWorker<List<ChessGame>, String>() {
-            override fun doInBackground(): List<ChessGame> {
+        statusLabel.text = "Importing public games in the background…"
+        logProgress("Importing public archive games for @$username…")
+        object : SwingWorker<Unit, List<ChessGame>>() {
+            private var fetchedCount = 0
+            private var newlyImported = 0
+            private var saveFailed = false
+
+            override fun doInBackground() {
                 Thread.currentThread().priority = Thread.MIN_PRIORITY
-                publish("Fetching Chess.com archive index…")
                 val sampleSeed = config.samplingSeed xor username.hashCode().toLong() xor importSampleNumber++
-                return chessCom.fetchSampledGames(
-                    username,
-                    config.archivesToImport,
-                    sampleSeed,
-                )
+                for (batch in chessCom.fetchGameBatches(username, config.archivesToImport, sampleSeed)) {
+                    if (isCancelled) break
+                    publish(batch)
+                }
             }
 
-            override fun process(chunks: MutableList<String>) {
-                chunks.forEach(::logProgress)
+            override fun process(chunks: MutableList<List<ChessGame>>) {
+                // Persist completed monthly archives in batches; a late network failure
+                // should not lose the months already fetched.
+                val games = chunks.flatten()
+                fetchedCount += games.size
+                val old = this@ChessBlitzWindow.state
+                val merged = (games + old.games).distinctBy(ChessGame::id).sortedByDescending(ChessGame::endTime)
+                if (merged.size != old.games.size) {
+                    this@ChessBlitzWindow.state = old.copy(games = merged)
+                    if (persist()) newlyImported += merged.size - old.games.size
+                    else {
+                        this@ChessBlitzWindow.state = old
+                        saveFailed = true
+                    }
+                }
+                logProgress("Fetched $fetchedCount games for @$username; ${this@ChessBlitzWindow.state.games.size} unique games cached.")
             }
 
             override fun done() {
                 importWorkerRunning = false
                 try {
-                    val fetched = get()
-                    val merged = (fetched + this@ChessBlitzWindow.state.games)
-                        .distinctBy(ChessGame::id)
-                        .sortedByDescending(ChessGame::endTime)
-                    val previousState = this@ChessBlitzWindow.state
-                    this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(
-                        games = merged,
-                        lastImportAt = System.currentTimeMillis(),
-                        sourceImportTimes = this@ChessBlitzWindow.state.sourceImportTimes + (username to System.currentTimeMillis()),
-                    )
+                    get()
+                    check(!saveFailed) { "Could not save one or more archive batches." }
+                    val old = this@ChessBlitzWindow.state
+                    val now = System.currentTimeMillis()
+                    this@ChessBlitzWindow.state = old.copy(lastImportAt = now,
+                        sourceImportTimes = old.sourceImportTimes + (username to now))
                     if (!persist()) {
-                        this@ChessBlitzWindow.state = previousState
-                        nextImportAttemptAt[username] = System.currentTimeMillis() + IMPORT_RETRY_MILLIS
-                        return
+                        this@ChessBlitzWindow.state = old
+                        error("Could not save archive import status.")
                     }
-                    val newlyImported = merged.size - previousState.games.size
-                    nextImportAttemptAt[username] = if (
-                        !PuzzleReadiness.isReady(this@ChessBlitzWindow.state.puzzles) &&
-                        newlyImported == 0
-                    ) {
-                        System.currentTimeMillis() + BOOTSTRAP_IMPORT_RETRY_MILLIS
-                    } else {
-                        0L
-                    }
-                    statusLabel.text = "Background import checked ${fetched.size} games; ${merged.size} available locally."
-                    logProgress("Import complete: ${fetched.size} games fetched; ${merged.size} unique games available for analysis.")
+                    nextImportAttemptAt[username] = if (newlyImported == 0)
+                        now + BOOTSTRAP_IMPORT_RETRY_MILLIS else 0L
+                    statusLabel.text = "Background import checked $fetchedCount games; ${old.games.size} available locally."
+                    logProgress("Import complete: $fetchedCount games fetched; ${old.games.size} unique games available for analysis.")
                 } catch (e: Exception) {
                     nextImportAttemptAt[username] = System.currentTimeMillis() + IMPORT_RETRY_MILLIS
-                    val message = "Background import failed and will retry later: ${e.cause?.message ?: e.message}"
+                    val message = "Background import will retry: ${e.cause?.message ?: e.message}. Previously saved batches are retained."
                     statusLabel.text = message
                     logProgress(message)
                 } finally {
@@ -698,23 +727,24 @@ private class ChessBlitzWindow(
     }
 
     private fun beginRound() {
+        val current = puzzleRound.snapshot()
+        if (current.status in setOf(RoundStatus.ACTIVE, RoundStatus.SOLVED, RoundStatus.FAILED)) {
+            navigation.showScreen(MenuScreen.PLAY)
+            return
+        }
         if (!PuzzleReadiness.isReady(state.puzzles)) {
             statusLabel.text = "Finding verified puzzles: ${PuzzleReadiness.verifiedCount(state.puzzles)} / ${PuzzleReadiness.MINIMUM_PUZZLES} found."
             return
         }
-        val current = puzzleRound.snapshot()
-        if (current.status == RoundStatus.ACTIVE || current.status == RoundStatus.SOLVED) {
-            tabbedPane.selectedIndex = PUZZLE_TAB_INDEX
-            return
-        }
         val seed = config.samplingSeed xor System.currentTimeMillis()
-        val snapshot = PuzzleRoundLauncher(tabbedPane, puzzleRound)
+        val snapshot = PuzzleRoundLauncher(puzzleRound) { navigation.showScreen(MenuScreen.PLAY) }
             .start(PuzzleSources.prioritise(state.puzzles.filter(Puzzle::isVerifiedMatePuzzle).shuffled(java.util.Random(seed)), state.preferredUsernames, state.games).take(config.puzzleTargetCount))
         if (snapshot.status == RoundStatus.EMPTY) {
             roundTimer.stop()
             puzzleTitle.text = "No puzzles yet"
             setPuzzleStatus("Public games are being collected and analyzed automatically.")
             contextLabel.text = "<html><div style='width:270px'>Public archive games are collected in the background. You may set preferred players in Settings.</div></html>"
+            reviewControls.clear()
             boardPanel.setPosition(ChessPosition.initial().fen(), false, false) {}
             timerBar.value = 0
             roundButton.text = "Start round"
@@ -730,7 +760,7 @@ private class ChessBlitzWindow(
     private fun onRoundButton() {
         when (puzzleRound.snapshot().status) {
             RoundStatus.SOLVED, RoundStatus.FAILED -> {
-                val next = PuzzleRoundLauncher(tabbedPane, puzzleRound).advance()
+                val next = PuzzleRoundLauncher(puzzleRound) { navigation.showScreen(MenuScreen.PLAY) }.advance()
                 if (next.status == RoundStatus.COMPLETE) showRoundComplete(next) else showPuzzle(next)
             }
             RoundStatus.ACTIVE -> finishAttempt(puzzleRound.giveUp(), "Puzzle failed. Review the game context, then continue.")
@@ -754,10 +784,13 @@ private class ChessBlitzWindow(
         val tagged = listOfNotNull(white, black).any { p -> state.preferredUsernames.any { it.equals(p, true) } }
         val intro = if (tagged) "<b>${escapeHtml(white.orEmpty())} vs ${escapeHtml(black.orEmpty())}</b><br/>From a preferred player's game.<br/><br/>" else ""
         contextLabel.text = "<html><div style='width:270px'>${intro}Original game details appear after your attempt.</div></html>"
+        reviewControls.clear()
         boardPanel.setPosition(puzzle.fen, board.sideToMove() == "BLACK", true, ::submitMove)
         applyHint(snapshot)
+        hintButton.text = "Hint"
         hintButton.isEnabled = true
         timerSettings.isEnabled = false
+        startButton.text = "Resume round"
         roundButton.text = "Give up"
         roundButton.isEnabled = true
         updateTimerDisplay(snapshot)
@@ -820,6 +853,7 @@ private class ChessBlitzWindow(
                 true,
                 ::submitMove,
             )
+            boardPanel.setLastMove(snapshot.lastMove)
             applyHint(snapshot)
             boardPanel.flashWrongSquare(move.take(2))
             setPuzzleStatus(if (snapshot.outOfTime) {
@@ -835,6 +869,7 @@ private class ChessBlitzWindow(
                 true,
                 ::submitMove,
             )
+            boardPanel.setLastMove(snapshot.lastMove)
             applyHint(snapshot)
             hintButton.text = "Hint"
             hintButton.isEnabled = true
@@ -868,8 +903,14 @@ private class ChessBlitzWindow(
         if (puzzle != null) {
             val playerSide = puzzle.sideToPlay
             puzzleTitle.text = "${puzzle.goalLabel}  •  $playerSide  •  ${if (snapshot.status == RoundStatus.SOLVED) "Solved" else "Failed"}"
+            // Render from the authoritative controller instead of relying on the board's
+            // click handler, then open the independent, read-only solution replay.
+            boardPanel.setPosition(snapshot.currentFen ?: puzzle.fen, playerSide == "Black", false) {}
+            boardPanel.setLastMove(snapshot.lastMove)
+            reviewControls.showSolution(puzzle, solved = snapshot.status == RoundStatus.SOLVED)
             revealContext(puzzle)
         }
+        updateTimerDisplay(snapshot)
         timerSettings.isEnabled = true
         hintButton.isEnabled = false
         hintButton.text = "Hint"
@@ -885,6 +926,8 @@ private class ChessBlitzWindow(
         boardPanel.setInputEnabled(false)
         timerBar.value = 0
         timerBar.string = "Complete"
+        reviewControls.clear()
+        startButton.text = "Play"
         roundButton.text = "Play again"
         roundButton.isEnabled = true
         hintButton.isEnabled = false
@@ -932,7 +975,6 @@ private class ChessBlitzWindow(
         value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 
     private companion object {
-        const val PUZZLE_TAB_INDEX = 1
         const val IMPORT_INTERVAL_MILLIS = 6 * 60 * 60 * 1000L
         const val IMPORT_RETRY_MILLIS = 30 * 60 * 1000L
         const val ANALYSIS_INTERVAL_MILLIS = 30 * 1000L

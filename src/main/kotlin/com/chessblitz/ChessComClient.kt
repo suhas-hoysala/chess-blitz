@@ -22,7 +22,11 @@ class ChessComClient(
     @Volatile
     private var lastRequestNanos = 0L
 
-    fun fetchSampledGames(username: String, archiveCount: Int, seed: Long): List<ChessGame> {
+    fun fetchSampledGames(username: String, archiveCount: Int?, seed: Long): List<ChessGame> =
+        fetchGameBatches(username, archiveCount, seed).flatten().distinctBy(ChessGame::id).toList()
+
+    /** Read one complete monthly archive at a time; no per-source game or puzzle cap. */
+    fun fetchGameBatches(username: String, archiveCount: Int?, seed: Long): Sequence<List<ChessGame>> = sequence {
         val safeName = username.trim().lowercase()
         require(safeName.matches(Regex("[a-z0-9_-]{1,25}"))) { "Enter a valid Chess.com username." }
         val player = getJson("${apiBaseUrl.trimEnd('/')}/player/${encode(safeName)}")
@@ -34,14 +38,13 @@ class ChessComClient(
             .toList()
             .map { it.asText() }
             .sorted()
-        val archives = ArchiveSampler.sampleArchives(archiveUrls, archiveCount.coerceIn(1, 12), seed)
-
-        val games = sequence {
-            archives.forEach { archive ->
-                yieldAll(gamesFromArchive(archive))
-            }
+        val archives = if (archiveCount == null) archiveUrls else
+            ArchiveSampler.sampleArchives(archiveUrls, archiveCount, seed)
+        for (archive in archives) {
+            // Consume and close the HTTP body before yielding, even if an optional
+            // caller target stops the import partway through the catalog.
+            yield(gamesFromArchive(archive).toList())
         }
-        return ArchiveSampler.reservoirSample(games, MAX_GAMES, seed xor safeName.hashCode().toLong())
     }
 
     private fun parseGame(node: JsonNode): ChessGame? {
@@ -84,10 +87,12 @@ class ChessComClient(
                     throw IllegalStateException("Chess.com returned an invalid archive.")
                 }
                 while (parser.nextToken() != com.fasterxml.jackson.core.JsonToken.END_OBJECT) {
+                    check(parser.currentToken() != null) { "Chess.com returned a truncated archive." }
                     val field = parser.currentName()
                     val token = parser.nextToken()
                     if (field == "games" && token == com.fasterxml.jackson.core.JsonToken.START_ARRAY) {
                         while (parser.nextToken() != com.fasterxml.jackson.core.JsonToken.END_ARRAY) {
+                            check(parser.currentToken() != null) { "Chess.com returned a truncated game list." }
                             val game = parseGame(mapper.readTree(parser))
                             if (game != null) yield(game)
                         }
@@ -123,7 +128,4 @@ class ChessComClient(
 
     private fun encode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8)
 
-    private companion object {
-        const val MAX_GAMES = 150
-    }
 }

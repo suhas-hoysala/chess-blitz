@@ -7,7 +7,7 @@ import kotlin.test.assertNull
 
 class AppConfigTest {
     @Test
-    fun `defaults to sampling archive strata across the year`() {
+    fun `defaults to all available archives`() {
         val directory = Files.createTempDirectory("chessblitz-config")
 
         val config = AppConfig.load(
@@ -15,7 +15,7 @@ class AppConfigTest {
             emptyMap(),
         )
 
-        assertEquals(12, config.archivesToImport)
+        assertNull(config.archivesToImport)
     }
 
     @Test
@@ -44,5 +44,7 @@ class AppConfigTest {
         assertEquals(33, config.puzzleTargetCount)
         assertEquals(directory, config.dataDirectory)
         assertNull(config.firebaseDatabaseUrl)
+        assertNull(AppConfig.load(envFile, mapOf("ARCHIVES_TO_IMPORT" to "all")).archivesToImport)
+        assertEquals(150, AppConfig.load(envFile, mapOf("ARCHIVES_TO_IMPORT" to "150")).archivesToImport)
     }
 }

@@ -17,6 +17,7 @@ class ChessBoardPanel : JPanel() {
     private var selected: String? = null
     private var legalDestinations: Set<String> = emptySet()
     private var hintedSquares: Set<String> = emptySet()
+    private var lastMoveSquares: Set<String> = emptySet()
     private var flashSquare: String? = null
     private var flashVisible = false
     private var flashCount = 0
@@ -41,6 +42,7 @@ class ChessBoardPanel : JPanel() {
         selected = null
         legalDestinations = emptySet()
         hintedSquares = emptySet()
+        lastMoveSquares = emptySet()
         clearWrongMoveFlash()
         blackAtBottom = blackToMove
         inputEnabled = enabled
@@ -51,6 +53,12 @@ class ChessBoardPanel : JPanel() {
     fun setInputEnabled(enabled: Boolean) {
         inputEnabled = enabled
         if (!enabled) { selected = null; legalDestinations = emptySet() }
+        repaint()
+    }
+
+    fun setLastMove(uci: String?) {
+        lastMoveSquares = uci?.lowercase()?.takeIf { it.matches(Regex("[a-h][1-8][a-h][1-8][qrbn]?")) }
+            ?.let { setOf(it.take(2), it.substring(2, 4)) }.orEmpty()
         repaint()
     }
 
@@ -100,6 +108,10 @@ class ChessBoardPanel : JPanel() {
                 val y = top + row * cell
                 g.color = if ((row + column) % 2 == 0) lightSquare else darkSquare
                 g.fillRect(x, y, cell, cell)
+                if (square in lastMoveSquares) {
+                    g.color = Color(0xAF, 0xC7, 0x45, 160)
+                    g.fillRect(x, y, cell, cell)
+                }
                 if (square in hintedSquares) {
                     g.color = Color(0xFF, 0xD5, 0x2A, 180)
                     g.fillRect(x, y, cell, cell)
