@@ -27,3 +27,12 @@ application {
 tasks.test {
     useJUnitPlatform()
 }
+
+tasks.register<JavaExec>("buildPuzzleDatabase") {
+    group = "application"
+    description = "Populate the configured puzzle database without launching the desktop app."
+    dependsOn(tasks.named("classes"))
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("com.chessblitz.BuildPuzzleDatabaseKt")
+    systemProperty("java.awt.headless", "true")
+}

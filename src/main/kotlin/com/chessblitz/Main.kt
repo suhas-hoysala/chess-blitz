@@ -648,9 +648,7 @@ private class ChessBlitzWindow(
                     onProgress = ::publish,
                     includeFoundMates = true,
                 )
-                val first = analyzer.analyzeGameDetailed(game, username)
-                val other = analyzer.analyzeGameDetailed(game, if (game.white.equals(username, true)) game.black else game.white)
-                val analysis = first.copy(positions = first.positions + other.positions, puzzles = first.puzzles + other.puzzles)
+                val analysis = analyzer.analyzeBothPlayers(game, username)
                 val repository = analysisRepository
                     ?: throw IllegalStateException("Analysis database unavailable")
                 repository.save(analysis)

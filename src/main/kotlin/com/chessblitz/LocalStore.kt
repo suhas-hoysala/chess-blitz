@@ -14,7 +14,7 @@ class LocalStore(private val dataDirectory: Path) {
     private val compatibleMapper = mapper.copy().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
 
     @Synchronized
-    fun load(): PersistentState {
+    fun load(readOnly: Boolean = false): PersistentState {
         if (!Files.exists(file)) return PersistentState()
         val json = Files.readString(file)
         val root = mapper.readTree(json)
@@ -24,8 +24,10 @@ class LocalStore(private val dataDirectory: Path) {
             // Legacy versions may have stored additional metadata. Keep a copy
             // before migrating/saving with the current schema, so it is recoverable.
             val compatibleState = compatibleMapper.treeToValue(root, PersistentState::class.java)
-            val backup = Files.createTempFile(dataDirectory, "chessblitz-legacy-", ".json")
-            Files.writeString(backup, json)
+            if (!readOnly) {
+                val backup = Files.createTempFile(dataDirectory, "chessblitz-legacy-", ".json")
+                Files.writeString(backup, json)
+            }
             compatibleState
         }
         val storedRulesVersion = root.path("puzzleRulesVersion").takeIf { it.isInt }?.asInt() ?: 0
@@ -47,7 +49,7 @@ class LocalStore(private val dataDirectory: Path) {
                 analyzedGameIds = state.analyzedGameIds - removedGameIds,
             )
         }
-        if (migrated != state) save(migrated)
+        if (!readOnly && migrated != state) save(migrated)
         return migrated
     }
 
