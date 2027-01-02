@@ -18,6 +18,7 @@ async function request(method, query = {}) {
 test('read-only and validates usernames without contacting the database', async () => {
   assert.equal((await request('POST')).status, 405);
   assert.equal((await request('GET', { usernames: 'invalid.name' })).status, 400);
+  assert.equal((await request('GET', { cursor: 'not!valid' })).status, 400);
 });
 
 test('catalog returns preferred game and compatible JSON', {
@@ -42,12 +43,24 @@ test('catalog returns preferred game and compatible JSON', {
       (puzzle_id,game_id,ply,fen,solution_uci,solution_line,mate_in,puzzle_kind,played_at,result,opponent,game_url,explanation)
       VALUES (${id + '|6|FOUND_MATE'},${id},6,${fen},'h5f7','h5f7',1,'FOUND_MATE',1700000000,'Won','opponent',
         'https://www.chess.com/game/test','Verified mate in one')`;
+    await sql`INSERT INTO chessblitz.position_analysis
+      (game_id,ply,fen,played_move,move_signal_weight,candidate_selection_weight,shallow_best_move,shallow_principal_variation,evaluation_swing_cp)
+      VALUES (${id},7,${fen},'h5f7',1,1,'h5f7','h5f7',0)`;
+    await sql`INSERT INTO chessblitz.generated_puzzles
+      (puzzle_id,game_id,ply,fen,solution_uci,solution_line,mate_in,puzzle_kind,played_at,result,opponent,game_url,explanation)
+      VALUES (${id + '|7|FOUND_MATE'},${id},7,${fen},'h5f7','h5f7',1,'FOUND_MATE',1700000000,'Won','opponent',
+        'https://www.chess.com/game/test','Verified mate in one')`;
     const response = await request('GET', { usernames: user, limit: '1' });
     assert.equal(response.status, 200);
     assert.equal(response.body.puzzles[0].whitePlayer, user);
     assert.equal(response.body.puzzles[0].kind, 'FOUND_MATE');
     assert.deepEqual(response.body.puzzles[0].solutionLine, ['h5f7']);
     assert.equal(response.body.puzzles[0].playedAt, 1700000000);
+    assert.equal(response.body.puzzles[0].id, id + '|6|FOUND_MATE');
+    assert.ok(response.body.nextCursor);
+    const next = await request('GET', { usernames: user, limit: '1', cursor: response.body.nextCursor });
+    assert.equal(next.status, 200);
+    assert.equal(next.body.puzzles[0].id, id + '|7|FOUND_MATE');
     assert.equal((await request('GET', { limit: '1' })).status, 200);
   } finally {
     await sql`DELETE FROM chessblitz.source_games WHERE game_id = ${id}`;

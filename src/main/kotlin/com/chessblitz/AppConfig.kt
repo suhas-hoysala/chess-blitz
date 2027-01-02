@@ -9,7 +9,7 @@ data class AppConfig(
     val dataDirectory: Path = Paths.get(System.getProperty("user.home"), ".chessblitz"),
     val firebaseDatabaseUrl: String? = null,
     val firebaseAuthToken: String? = null,
-    val archivesToImport: Int = 12,
+    val archivesToImport: Int? = null,
     val samplingSeed: Long = 20261129L,
     val puzzleTargetCount: Int = 20,
     val postgres: PostgresConfig? = null,
@@ -31,7 +31,12 @@ data class AppConfig(
             val values = fileValues + environment
             fun value(name: String): String? = values[name]?.trim()?.takeIf(String::isNotEmpty)
 
-            val archives = value("ARCHIVES_TO_IMPORT")?.toIntOrNull()?.coerceIn(1, 12) ?: 12
+            // An unset value or "all" scans the complete archive. Positive values are
+            // an optional, explicit sampling preference, not a puzzle catalog ceiling.
+            val archives = value("ARCHIVES_TO_IMPORT")?.takeUnless { it.equals("all", true) }?.let {
+                it.toIntOrNull()?.takeIf { count -> count > 0 }
+                    ?: error("ARCHIVES_TO_IMPORT must be all or a positive integer.")
+            }
             val seed = value("GAME_SAMPLE_SEED")?.toLongOrNull() ?: 20261129L
             val puzzleTarget = value("PUZZLE_TARGET_COUNT")?.toIntOrNull()?.coerceIn(1, 100) ?: 20
             return AppConfig(

@@ -13,15 +13,16 @@ class PuzzleDatabaseBuilderTest {
     @TempDir lateinit var directory: Path
 
     @Test fun `options accept a total larger than the round size and normalize usernames`() {
-        assertEquals(PuzzleBuildOptions(20), PuzzleBuildOptions.parse(emptyArray(), 20))
+        assertEquals(PuzzleBuildOptions(), PuzzleBuildOptions.parse(emptyArray()))
+        assertEquals(PuzzleBuildOptions(), PuzzleBuildOptions.parse(arrayOf("--target", "all")))
         assertEquals(
             PuzzleBuildOptions(500, listOf("alice", "bob"), 5),
-            PuzzleBuildOptions.parse(arrayOf("--target", "500", "--usernames", "@Alice,bob", "--samples", "5"), 20),
+            PuzzleBuildOptions.parse(arrayOf("--target", "500", "--usernames", "@Alice,bob", "--samples", "5")),
         )
-        assertFails { PuzzleBuildOptions.parse(arrayOf("--target", "0"), 20) }
-        assertFails { PuzzleBuildOptions.parse(arrayOf("--samples", "0"), 20) }
-        assertFails { PuzzleBuildOptions.parse(arrayOf("--usernames", ""), 20) }
-        assertFails { PuzzleBuildOptions.parse(arrayOf("--bogus", "1"), 20) }
+        assertFails { PuzzleBuildOptions.parse(arrayOf("--target", "0")) }
+        assertFails { PuzzleBuildOptions.parse(arrayOf("--samples", "0")) }
+        assertFails { PuzzleBuildOptions.parse(arrayOf("--usernames", "")) }
+        assertFails { PuzzleBuildOptions.parse(arrayOf("--bogus", "1")) }
     }
 
     @Test fun `build scans both players persists puzzles and resumes without importing already analyzed games`() {
@@ -47,7 +48,7 @@ class PuzzleDatabaseBuilderTest {
         val calls = mutableListOf<Pair<String, Long>>()
         val secondBuilder = PuzzleDatabaseBuilder(
             repo,
-            fetchGames = { source, seed -> calls.add(source to seed); listOf(game, next, next) },
+            fetchGames = { source, seed -> calls.add(source to seed); sequenceOf(listOf(game, next, next)) },
             analyzeGame = { sourceGame, user ->
                 assertEquals(next.id, sourceGame.id)
                 analyze(sourceGame, user)
@@ -68,7 +69,7 @@ class PuzzleDatabaseBuilderTest {
             repo,
             fetchGames = { user, seed ->
                 calls.add(user to seed)
-                if (user == "unavailable") error("archive unavailable") else listOf(game)
+                if (user == "unavailable") error("archive unavailable") else sequenceOf(listOf(game))
             },
             analyzeGame = ::analyze,
         )
@@ -77,6 +78,40 @@ class PuzzleDatabaseBuilderTest {
         assertEquals(1, result.analyzed)
         assertEquals(listOf("unavailable" to 7L, "alice" to 7L, "unavailable" to 8L, "alice" to 8L), calls)
         assertEquals(1, GameAnalysisRepository(directory).countVerifiedPuzzles())
+    }
+
+    @Test fun `unlimited default continues across batches and sources beyond a round size`() {
+        val repo = GameAnalysisRepository(directory)
+        val games = (1..24).map { game("game-$it") }
+        val calls = mutableListOf<String>()
+        val result = PuzzleDatabaseBuilder(repo,
+            fetchGames = { user, _ ->
+                calls += user
+                if (user == "alice") sequenceOf(games.take(12), games.drop(12).take(5))
+                else sequenceOf(games.drop(17), games.take(2))
+            },
+            analyzeGame = ::analyze,
+        ).build(PuzzleBuildOptions(), listOf("alice", "bob"), emptyList(), 42)
+        assertTrue(result.complete)
+        assertEquals(24, result.verified)
+        assertEquals(24, result.analyzed)
+        assertEquals(listOf("alice", "bob"), calls)
+        assertEquals(24, repo.loadPuzzles().size)
+    }
+
+    @Test fun `catalog loading works past the old 5000 puzzle ceiling`() {
+        val repo = GameAnalysisRepository(directory)
+        val result = analyze(game("large"), "alice")
+        val puzzle = result.puzzles.single()
+        val position = result.positions.single { it.ply == puzzle.ply }.copy(insightKind = null)
+        // Distinct database plies/IDs reproduce the former listing boundary without
+        // needing thousands of separate transactions or live archive downloads.
+        val positions = (1..5001).map { position.copy(ply = it) }
+        val puzzles = (1..5001).map { puzzle.copy(id = "puzzle-$it", ply = it) }
+        repo.save(result.copy(positions = positions, puzzles = puzzles))
+        assertEquals(5001, repo.loadPuzzles().size)
+        assertEquals(5001, repo.loadPuzzles(limit = 5001).size)
+        assertEquals(2, repo.loadPuzzles(limit = 2).size)
     }
 
     @Test fun `loading cached games for the task does not rewrite legacy JSON`() {

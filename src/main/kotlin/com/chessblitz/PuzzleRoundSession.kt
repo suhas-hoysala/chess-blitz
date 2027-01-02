@@ -24,6 +24,7 @@ data class RoundSnapshot(
     val outOfTime: Boolean = false,
     val currentFen: String? = null,
     val expectedMove: String? = null,
+    val lastMove: String? = null,
 )
 
 enum class PuzzleHintStage {
@@ -74,5 +75,6 @@ class PuzzleRoundSession(
         outOfTime = outOfTime(),
         currentFen = currentFen(),
         expectedMove = expectedMove(),
+        lastMove = lastMove(),
     )
 }

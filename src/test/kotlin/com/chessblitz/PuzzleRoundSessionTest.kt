@@ -6,7 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import javax.swing.JTabbedPane
+import javax.swing.JPanel
 
 class PuzzleRoundSessionTest {
     @Test
@@ -24,29 +24,22 @@ class PuzzleRoundSessionTest {
     }
 
     @Test
-    fun `launcher switches to the visible puzzle tab while starting the round`() {
-        val tabs = JTabbedPane().apply {
-            addTab("Your games", javax.swing.JPanel())
-            addTab("Puzzle round", javax.swing.JPanel())
-        }
+    fun `launcher switches to the visible play screen while starting the round`() {
+        val menu = menu()
         val round = PuzzleRoundSession(perMoveSeconds = 5, nowNanos = { 0L })
 
-        val started = PuzzleRoundLauncher(tabs, round).start(listOf(puzzle()))
+        val started = PuzzleRoundLauncher(round) { menu.showScreen(MenuScreen.PLAY) }.start(listOf(puzzle()))
 
-        assertEquals(1, tabs.selectedIndex)
+        assertEquals(MenuScreen.PLAY, menu.currentScreen)
         assertEquals(RoundStatus.ACTIVE, started.status)
         assertEquals("puzzle-1", started.puzzle?.id)
     }
 
     @Test
     fun `failed puzzle advances to the next visible puzzle`() {
-        val tabs = JTabbedPane().apply {
-            addTab("Your games", javax.swing.JPanel())
-            addTab("Puzzle round", javax.swing.JPanel())
-            selectedIndex = 0
-        }
+        val menu = menu()
         val round = PuzzleRoundSession(perMoveSeconds = 5, nowNanos = { 0L })
-        val launcher = PuzzleRoundLauncher(tabs, round)
+        val launcher = PuzzleRoundLauncher(round) { menu.showScreen(MenuScreen.PLAY) }
         launcher.start(listOf(puzzle(), puzzle().copy(id = "puzzle-2")))
         val failed = round.giveUp()
 
@@ -56,7 +49,7 @@ class PuzzleRoundSessionTest {
         assertEquals(RoundStatus.ACTIVE, next.status)
         assertEquals("puzzle-2", next.puzzle?.id)
         assertEquals(2, next.index)
-        assertEquals(1, tabs.selectedIndex)
+        assertEquals(MenuScreen.PLAY, menu.currentScreen)
     }
 
     @Test
@@ -119,12 +112,14 @@ class PuzzleRoundSessionTest {
 
         assertEquals(RoundStatus.ACTIVE, firstMove.status)
         assertEquals("f1c4", firstMove.expectedMove)
+        assertEquals("b8c6", firstMove.lastMove)
         assertEquals("WHITE", fenAfterFirstReply.sideToMove())
         assertEquals(false, wrongMove.moveWasCorrect)
         assertEquals(firstMove.currentFen, wrongMove.currentFen)
         assertEquals(RoundStatus.ACTIVE, secondMove.status)
         assertEquals("h5f7", secondMove.expectedMove)
         assertEquals(RoundStatus.SOLVED, finalMove.status)
+        assertEquals("h5f7", finalMove.lastMove)
         assertTrue(ChessPosition.fromFen(finalMove.currentFen!!).isCheckmate())
         assertEquals(RoundStatus.COMPLETE, round.advance().status)
     }
@@ -207,6 +202,11 @@ class PuzzleRoundSessionTest {
         kotlin.test.assertFailsWith<IllegalStateException> {
             round.setPerMoveSeconds(15)
         }
+    }
+
+    private fun menu() = MenuNavigator().apply {
+        MenuScreen.entries.forEach { register(it, JPanel()) }
+        showScreen(MenuScreen.HOME)
     }
 
     private fun puzzle(solution: String = "e2e4") = Puzzle(

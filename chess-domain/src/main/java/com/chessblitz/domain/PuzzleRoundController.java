@@ -30,7 +30,8 @@ public final class PuzzleRoundController {
             HintStage hintStage,
             boolean outOfTime,
             String currentFen,
-            String expectedMove
+            String expectedMove,
+            String lastMove
     ) {}
 
     private final LongSupplier nowNanos;
@@ -166,7 +167,8 @@ public final class PuzzleRoundController {
                 hintStage,
                 outOfTime,
                 currentPosition == null ? null : currentPosition.fen(),
-                puzzle == null ? null : expectedMove(puzzle)
+                puzzle == null ? null : expectedMove(puzzle),
+                puzzle == null || moveIndex <= 0 ? null : puzzle.solutionLine().get(moveIndex - 1)
         );
     }
 
