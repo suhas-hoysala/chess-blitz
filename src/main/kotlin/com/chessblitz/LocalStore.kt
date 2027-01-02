@@ -38,10 +38,10 @@ class LocalStore(private val dataDirectory: Path) {
                 puzzleRulesVersion = CURRENT_PUZZLE_RULES_VERSION,
             )
         } else {
-            val validPuzzles = state.puzzles.filter(Puzzle::isVerifiedMatePuzzle)
+            val validPuzzles = state.puzzles.filter(Puzzle::isVerifiedPuzzle)
             val retainedGameIds = validPuzzles.mapTo(mutableSetOf(), Puzzle::gameId)
             val removedGameIds = state.puzzles.asSequence()
-                .filterNot(Puzzle::isVerifiedMatePuzzle)
+                .filterNot(Puzzle::isVerifiedPuzzle)
                 .map(Puzzle::gameId)
                 .toSet() - retainedGameIds
             state.copy(

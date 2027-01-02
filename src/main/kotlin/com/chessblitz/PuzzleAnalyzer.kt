@@ -42,6 +42,7 @@ class PuzzleAnalyzer(
             .toList()
         val candidates = mutableListOf<CandidatePosition>()
         val recordsByPly = linkedMapOf<Int, PositionAnalysisRecord>()
+        val defenseCandidates = mutableListOf<Pair<GamePosition, String>>()
 
         userPositions.forEach { position ->
             onProgress("Checking ply ${position.ply + 1}/${positions.size}: ${position.moveUci}")
@@ -80,6 +81,9 @@ class PuzzleAnalyzer(
                 evaluationSwingCp = discoverySignal.evaluationSwingCp,
             )
 
+            // Stockfish identifies possible blunders; acceptance is determined by exhaustive
+            // legal-move checking, not by the engine's preferred defensive move.
+            if (afterPlayed?.mateIn == 1) defenseCandidates += position to before.bestMove
             val expectedMateIn = before.mateIn?.takeIf {
                 it in 1..2 && (includeFoundMates || !sameMove(before.bestMove, position.moveUci))
             }
@@ -202,6 +206,16 @@ class PuzzleAnalyzer(
                 )
                 onProgress("Verified mate in ${candidate.expectedMateIn} at ply ${position.ply + 1}: ${solutionLine.joinToString(" ")}")
             }
+        }
+        val occupied = puzzles.mapTo(mutableSetOf(), Puzzle::ply)
+        for ((position, preferred) in defenseCandidates) {
+            if (position.ply in occupied) continue
+            val puzzle = DefensePuzzleVerifier.puzzle(game, position, preferred) ?: continue
+            puzzles += puzzle
+            recordsByPly[position.ply]?.let { record ->
+                recordsByPly[position.ply] = record.copy(insightKind = PuzzleKind.AVOID_MATE)
+            }
+            onProgress("Verified prevent-mate puzzle at ply ${position.ply + 1}: ${puzzle.goodMoves.size} safe moves")
         }
         return GameAnalysisResult(
             game = game,

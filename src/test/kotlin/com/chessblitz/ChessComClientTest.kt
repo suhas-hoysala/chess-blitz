@@ -52,7 +52,11 @@ class ChessComClientTest {
             val imported = client.fetchSampledGames("alice", archiveCount = null, seed = 41L)
 
             assertEquals(151, imported.size)
-            assertEquals("https://www.chess.com/game/1", imported.first().id)
+            assertEquals(imported.map(ChessGame::id),
+                client.fetchSampledGames("alice", archiveCount = null, seed = 41L).map(ChessGame::id))
+            assertTrue(imported.map(ChessGame::id) !=
+                client.fetchSampledGames("alice", archiveCount = null, seed = 42L).map(ChessGame::id))
+            assertEquals("https://www.chess.com/game/1", imported.single { it.id.endsWith("/1") }.id)
             assertEquals("alice", imported.first().white)
             assertEquals(1680, imported.first().whiteRating)
             assertEquals(1700, imported.first().blackRating)

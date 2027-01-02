@@ -30,6 +30,7 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
             connection.createStatement().use { it.execute("CREATE SCHEMA IF NOT EXISTS chessblitz") }
         }
         initialize()
+        backfillDefensePuzzles()
     }
 
     @Synchronized
@@ -154,10 +155,11 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
     @Synchronized
     fun countVerifiedPuzzles(): Int = connection().use { connection ->
         connection.prepareStatement(
-            """SELECT p.fen, p.solution_uci, p.solution_line, p.mate_in
+            """SELECT p.fen, p.solution_uci, p.solution_line, p.mate_in, p.puzzle_kind, a.played_move
                FROM generated_puzzles p
                JOIN position_analysis a ON a.game_id = p.game_id AND a.ply = p.ply
-               WHERE p.puzzle_kind IN ('MISSED_MATE', 'FOUND_MATE') AND p.mate_in IN (1, 2)"""
+               WHERE (p.puzzle_kind IN ('MISSED_MATE', 'FOUND_MATE') AND p.mate_in IN (1, 2))
+                  OR (p.puzzle_kind = 'AVOID_MATE' AND p.mate_in IS NULL)"""
         ).use { statement ->
             statement.executeQuery().use { rows ->
                 var count = 0
@@ -165,8 +167,15 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                     val solution = rows.getString("solution_uci")
                     val line = rows.getString("solution_line").split(Regex("\\s+")).filter(String::isNotBlank)
                     val moves = line.ifEmpty { listOf(solution) }
-                    if (moves.first().equals(solution, true) &&
-                        MatePuzzleVerifier.verifies(rows.getString("fen"), moves, rows.getInt("mate_in"))) count++
+                    val valid = if (rows.getString("puzzle_kind") == "AVOID_MATE") {
+                        moves == listOf(solution) &&
+                            DefensePuzzleVerifier.safeMoves(rows.getString("fen"), rows.getString("played_move"))
+                                .any { it.equals(solution, true) }
+                    } else {
+                        moves.first().equals(solution, true) &&
+                            MatePuzzleVerifier.verifies(rows.getString("fen"), moves, rows.getInt("mate_in"))
+                    }
+                    if (valid) count++
                 }
                 count
             }
@@ -366,6 +375,82 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                         merge.executeUpdate()
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Add verified defensive puzzles from the existing, already-analyzed catalog.
+     * This is an additive migration: do not invalidate or delete the mate catalog,
+     * re-download PGNs, or require Stockfish to scan every saved game again.
+     */
+    private fun backfillDefensePuzzles() {
+        connection().use { connection ->
+            connection.autoCommit = false
+            try {
+                val migrated = connection.prepareStatement(
+                    "SELECT 1 FROM app_metadata WHERE metadata_key = 'defense_backfill_v1'"
+                ).use { it.executeQuery().use { rows -> rows.next() } }
+                if (!migrated) {
+                    connection.prepareStatement(
+                        """SELECT a.game_id, a.ply, a.fen, a.played_move,
+                                  COALESCE(a.confirmed_best_move, a.shallow_best_move) AS best_move,
+                                  g.game_url, g.played_at, g.white, g.black, g.white_result, g.black_result, g.time_class
+                           FROM position_analysis a JOIN source_games g ON a.game_id = g.game_id
+                           WHERE a.evaluation_after_mate = 1 AND NOT EXISTS (
+                               SELECT 1 FROM generated_puzzles p
+                               WHERE p.game_id = a.game_id AND p.ply = a.ply
+                           )"""
+                    ).use { statement ->
+                        statement.executeQuery().use { rows ->
+                            while (rows.next()) {
+                                val game = ChessGame(rows.getString("game_id"), rows.getString("game_url"), "",
+                                    rows.getLong("played_at"), rows.getString("white"), rows.getString("black"),
+                                    rows.getString("white_result"), rows.getString("black_result"), rows.getString("time_class"))
+                                val fen = rows.getString("fen")
+                                val side = if (fen.split(' ').getOrNull(1) == "w") "white" else "black"
+                                val position = GamePosition(rows.getInt("ply"), fen, side, rows.getString("played_move"))
+                                val puzzle = DefensePuzzleVerifier.puzzle(game, position, rows.getString("best_move")) ?: continue
+                                savePuzzle(connection, puzzle)
+                                connection.prepareStatement(
+                                    "UPDATE position_analysis SET insight_kind = ? WHERE game_id = ? AND ply = ?"
+                                ).use { update ->
+                                    update.setString(1, PuzzleKind.AVOID_MATE.name)
+                                    update.setString(2, game.id)
+                                    update.setInt(3, position.ply)
+                                    update.executeUpdate()
+                                }
+                                connection.prepareStatement(
+                                    """INSERT INTO puzzle_insights
+                                       (insight_id, game_id, ply, insight_kind, description, played_move, best_move,
+                                        evaluation_swing_cp, verified_depth, puzzle_id, created_at)
+                                       SELECT ?, a.game_id, a.ply, ?, ?, a.played_move, ?,
+                                              a.evaluation_swing_cp, a.verified_depth, ?, ?
+                                       FROM position_analysis a WHERE a.game_id = ? AND a.ply = ?"""
+                                ).use { insert ->
+                                    insert.setString(1, puzzle.id)
+                                    insert.setString(2, PuzzleKind.AVOID_MATE.name)
+                                    insert.setString(3, insightDescription(PuzzleKind.AVOID_MATE))
+                                    insert.setString(4, puzzle.solutionUci)
+                                    insert.setString(5, puzzle.id)
+                                    insert.setLong(6, System.currentTimeMillis())
+                                    insert.setString(7, game.id)
+                                    insert.setInt(8, position.ply)
+                                    insert.executeUpdate()
+                                }
+                            }
+                        }
+                    }
+                    connection.prepareStatement(
+                        "INSERT INTO app_metadata (metadata_key, metadata_value) VALUES ('defense_backfill_v1', '1')"
+                    ).use { it.executeUpdate() }
+                }
+                connection.commit()
+            } catch (e: Exception) {
+                connection.rollback()
+                throw e
+            } finally {
+                connection.autoCommit = true
             }
         }
     }

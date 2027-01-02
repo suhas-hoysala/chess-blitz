@@ -8,11 +8,13 @@ import javax.swing.JPanel
 internal data class ReviewPosition(val fen: String, val lastMove: String? = null)
 
 /** Replay only the solution, without ever modifying the round controller or its clock. */
-internal class PuzzleMoveReview(puzzle: Puzzle, atEnd: Boolean) {
+internal class PuzzleMoveReview(puzzle: Puzzle, atEnd: Boolean, defensiveMove: String? = null) {
     private val positions = buildList {
         val board = ChessPosition.fromFen(puzzle.fen)
         add(ReviewPosition(board.fen()))
-        for (move in puzzle.solutionLine) {
+        val moves = if (puzzle.kind == PuzzleKind.AVOID_MATE && defensiveMove != null &&
+            puzzle.goodMoves.any { it.equals(defensiveMove, true) }) listOf(defensiveMove) else puzzle.solutionLine
+        for (move in moves) {
             if (!board.play(move)) break
             add(ReviewPosition(board.fen(), move))
         }
@@ -52,8 +54,8 @@ internal class PuzzleReviewControls(
         clear()
     }
 
-    fun showSolution(puzzle: Puzzle, solved: Boolean) {
-        review = PuzzleMoveReview(puzzle, atEnd = solved)
+    fun showSolution(puzzle: Puzzle, solved: Boolean, defensiveMove: String? = null) {
+        review = PuzzleMoveReview(puzzle, atEnd = solved, defensiveMove = defensiveMove)
         render()
     }
 

@@ -184,9 +184,20 @@ class ChessBoardPanel : JPanel() {
                 legalDestinations = board.legalMovesFrom(square).map { it.to() }.toSet()
             }
         } else {
-            val move = board.legalMoves().firstOrNull {
+            val choices = board.legalMoves().filter {
                 it.from() == selectedSquare && it.to() == square
             }
+            val move = if (choices.size > 1) {
+                // Promotions can share source/destination squares. Let the player choose
+                // so defensive underpromotions are as playable as queen promotions.
+                val names = mapOf('q' to "Queen", 'r' to "Rook", 'b' to "Bishop", 'n' to "Knight")
+                val labels = choices.map { names[it.uci().last()] ?: it.uci() }
+                val chosen = javax.swing.JOptionPane.showInputDialog(this, "Promote pawn to:",
+                    "Choose promotion", javax.swing.JOptionPane.QUESTION_MESSAGE, null,
+                    labels.toTypedArray(), labels.first())
+                if (chosen == null) return
+                choices[labels.indexOf(chosen)]
+            } else choices.firstOrNull()
             if (move != null) {
                 val uci = move.uci()
                 board.play(uci)

@@ -38,12 +38,14 @@ class ChessComClient(
             .toList()
             .map { it.asText() }
             .sorted()
-        val archives = if (archiveCount == null) archiveUrls else
-            ArchiveSampler.sampleArchives(archiveUrls, archiveCount, seed)
+        val archives = (if (archiveCount == null) archiveUrls else
+            ArchiveSampler.sampleArchives(archiveUrls, archiveCount, seed))
+            .shuffled(java.util.Random(seed xor safeName.hashCode().toLong()))
         for (archive in archives) {
             // Consume and close the HTTP body before yielding, even if an optional
             // caller target stops the import partway through the catalog.
-            yield(gamesFromArchive(archive).toList())
+            yield(gamesFromArchive(archive).toList().sortedBy(ChessGame::id)
+                .shuffled(java.util.Random(seed xor archive.hashCode().toLong())))
         }
     }
 
