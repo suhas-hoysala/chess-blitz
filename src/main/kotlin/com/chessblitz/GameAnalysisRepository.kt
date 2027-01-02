@@ -149,6 +149,29 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
         }
     }
 
+    /** Count the full verified catalog, rather than the bounded public/UI listing. */
+    @Synchronized
+    fun countVerifiedPuzzles(): Int = connection().use { connection ->
+        connection.prepareStatement(
+            """SELECT p.fen, p.solution_uci, p.solution_line, p.mate_in
+               FROM generated_puzzles p
+               JOIN position_analysis a ON a.game_id = p.game_id AND a.ply = p.ply
+               WHERE p.puzzle_kind IN ('MISSED_MATE', 'FOUND_MATE') AND p.mate_in IN (1, 2)"""
+        ).use { statement ->
+            statement.executeQuery().use { rows ->
+                var count = 0
+                while (rows.next()) {
+                    val solution = rows.getString("solution_uci")
+                    val line = rows.getString("solution_line").split(Regex("\\s+")).filter(String::isNotBlank)
+                    val moves = line.ifEmpty { listOf(solution) }
+                    if (moves.first().equals(solution, true) &&
+                        MatePuzzleVerifier.verifies(rows.getString("fen"), moves, rows.getInt("mate_in"))) count++
+                }
+                count
+            }
+        }
+    }
+
     @Synchronized
     fun loadAnalyzedGameIds(): Set<String> = connection().use { connection ->
         connection.createStatement().use { statement ->

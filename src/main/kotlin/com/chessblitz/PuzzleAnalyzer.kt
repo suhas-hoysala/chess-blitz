@@ -14,6 +14,19 @@ class PuzzleAnalyzer(
     fun analyzeGame(game: ChessGame, username: String): List<Puzzle> =
         analyzeGameDetailed(game, username).puzzles
 
+    /** Scan both sides before saving, so a game is never recorded as only half analyzed. */
+    fun analyzeBothPlayers(game: ChessGame, username: String = game.white): GameAnalysisResult {
+        require(game.white.equals(username, true) || game.black.equals(username, true))
+        val first = analyzeGameDetailed(game, username)
+        val opponent = if (game.white.equals(username, true)) game.black else game.white
+        if (opponent.equals(username, true)) return first
+        val second = analyzeGameDetailed(game, opponent)
+        return first.copy(
+            positions = first.positions + second.positions,
+            puzzles = first.puzzles + second.puzzles,
+        )
+    }
+
     fun analyzeGameDetailed(game: ChessGame, username: String): GameAnalysisResult {
         val positions = PgnPositions.positions(game.pgn)
         val userIsWhite = game.white.equals(username, ignoreCase = true)

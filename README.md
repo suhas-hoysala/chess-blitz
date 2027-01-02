@@ -58,7 +58,7 @@ Use a dedicated least-privilege DB role for a deployed importer, granted creatio
 
 ### 4. Vercel backend / distributed app
 
-The `backend/` directory contains a separate read-only Node.js Vercel function at `/api/puzzles`, using the same `postgres` library and `POSTGRES_URL` setting as the website. Run the desktop importer in trusted production mode to populate the DB, then:
+The `backend/` directory contains a separate read-only Node.js Vercel function at `/api/puzzles`, using the same `postgres` library and `POSTGRES_URL` setting as the website. Run the headless database builder (below) or the desktop importer in trusted production mode to populate the DB, then:
 
 1. Create a Vercel project for this repository with root directory `backend`.
 2. Add its `POSTGRES_URL` server-side (prefer a read-only role with USAGE on schema chessblitz and SELECT on source_games, position_analysis and generated_puzzles). Redeploy.
@@ -67,6 +67,23 @@ The `backend/` directory contains a separate read-only Node.js Vercel function a
 The API returns a bounded, parameterized query of public puzzle metadata and prioritises the optional username tags. This client mode reads and caches the central catalog; it does not run the importer. To discover additional tagged users in the shared catalog, add them to the trusted importer's Settings or `PUZZLE_SOURCE_USERNAMES`. The function intentionally does not expose private writes, arbitrary SQL or database credentials. It is designed for public Chess.com game/puzzle data only. It can alternatively be adapted into the existing website Vercel backend without changing its existing database tables.
 
 The old single-profile Firebase upload is not used by this profile-free interface; PostgreSQL replaces it as the optional shared puzzle catalog.
+
+## Build the puzzle database without the UI
+
+Run the original task name to import public games, analyze both players with Stockfish, and save verified mate-in-one/two puzzles and game analysis directly to the configured database:
+
+```sh
+./gradlew buildPuzzleDatabase
+./gradlew buildPuzzleDatabase --args="--target 500 --usernames hikaru,gothamchess --samples 5"
+```
+
+The task uses the same `.env` and environment variables as `run`: embedded H2 by default, local Docker PostgreSQL, or trusted hosted PostgreSQL (with `APP_ENV=production`). Unset `PUZZLE_API_URL` on the importer; the public API is read-only. Stockfish is provisioned only if new games need analysis. Close the desktop app before running the task against the same H2 file, and run only one importer at a time against a catalog.
+
+- `--target`: desired **total** number of verified puzzles in the selected database, not the number to add. Defaults to `PUZZLE_TARGET_COUNT` (20); explicit targets can exceed the round-size limit. The task finishes immediately if the catalog already meets the target.
+- `--usernames`: optional comma-separated public Chess.com accounts to import. Otherwise it uses locally saved preferred tags and `PUZZLE_SOURCE_USERNAMES`. Existing cached games are considered first (filtered to the specified users when passed explicitly); the task does not rewrite local JSON.
+- `--samples`: number of archive sampling passes (default 3, range 1–100); each pass uses a different seed. The task respects `ARCHIVES_TO_IMPORT` and `GAME_SAMPLE_SEED`.
+
+Each game is saved atomically, including its PGN and both players' position analysis. Subsequent runs skip games already analyzed in that database. If the available samples do not reach the target, the task exits unsuccessfully with a summary but retains all saved work. Increase the sample limit, change `GAME_SAMPLE_SEED`, add different sources or raise the target to grow the catalog. Use `./gradlew buildPuzzleDatabase --args="--help"` for the available options.
 
 ## Stockfish and import
 
