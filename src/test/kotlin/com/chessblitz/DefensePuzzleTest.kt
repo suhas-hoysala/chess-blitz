@@ -4,10 +4,12 @@ import com.chessblitz.domain.ChessPosition
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.CopyOnWriteArrayList
 import java.nio.file.Path
 import java.sql.DriverManager
 import javax.swing.JButton
-import javax.swing.JPanel
 import javax.swing.SwingUtilities
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -73,19 +75,92 @@ class DefensePuzzleTest {
             round.start(listOf(puzzle))
             assertEquals(RoundStatus.SOLVED, round.submitMove(move).status, move)
         }
+    }
+
+    @Test fun `blunder replay uses the recorded wrong move and a verified checkmating reply`() {
+        val puzzle = analysis().puzzles.single()
+        assertEquals(listOf("g2g4", "d8h4"), DefensePuzzleVerifier.matingLine(puzzle.fen, puzzle.originalMove))
+        assertTrue(DefensePuzzleVerifier.matingLine(puzzle.fen, "e2e4").isEmpty())
+        assertTrue(DefensePuzzleVerifier.matingLine(puzzle.fen, "a1a8").isEmpty())
+        assertTrue(DefensePuzzleVerifier.matingLine(puzzle.fen, null).isEmpty())
+        assertTrue(DefensePuzzleVerifier.matingLine("invalid FEN", puzzle.originalMove).isEmpty())
+        assertNull(PuzzleMoveReview.blunder(puzzle.copy(kind = PuzzleKind.FOUND_MATE)))
+
+        val replay = checkNotNull(PuzzleMoveReview.blunder(puzzle))
+        assertEquals(2, replay.total)
+        assertEquals(puzzle.fen, replay.current.fen)
+        replay.next()
+        assertEquals("g2g4", replay.current.lastMove)
+        assertFalse(ChessPosition.fromFen(replay.current.fen).isCheckmate())
+        replay.next()
+        assertEquals("d8h4", replay.current.lastMove)
+        assertTrue(ChessPosition.fromFen(replay.current.fen).isCheckmate())
+        replay.previous()
+        assertEquals("g2g4", replay.current.lastMove)
+        replay.previous()
+        assertEquals(puzzle.fen, replay.current.fen)
+    }
+
+    @Test fun `show forced checkmate automatically plays both moves and leaves the result unchanged`() {
+        val puzzle = analysis().puzzles.single()
+        val round = PuzzleRoundSession(5) { 0L }
+        round.start(listOf(puzzle))
+        val alternative = puzzle.goodMoves.first { it != puzzle.solutionUci }
+        val solved = round.submitMove(alternative)
+        val frames = CopyOnWriteArrayList<ReviewPosition>()
+        val mateShown = CountDownLatch(1)
+        lateinit var controls: PuzzleReviewControls
         SwingUtilities.invokeAndWait {
-            var preview: String? = null
-            val buttons = DefenseMoveButtons { preview = it }
-            assertFalse(buttons.isVisible)
-            buttons.showMoves(puzzle.goodMoves)
-            val grid = buttons.components.filterIsInstance<JPanel>().single()
-            val choices = grid.components.filterIsInstance<JButton>()
-            assertEquals(puzzle.goodMoves, choices.map { it.text })
-            choices.last().doClick(0)
-            assertEquals(puzzle.goodMoves.last(), preview)
-            buttons.clear()
-            assertFalse(buttons.isVisible)
+            controls = PuzzleReviewControls(blunderDelayMillis = 20) { position ->
+                frames.add(position)
+                if (ChessPosition.fromFen(position.fen).isCheckmate()) mateShown.countDown()
+            }
+            controls.showSolution(puzzle, solved = true, defensiveMove = alternative)
+            assertTrue(controls.showBlunder(puzzle))
+            assertEquals("g2g4", frames.last().lastMove)
         }
+        assertTrue(mateShown.await(5, TimeUnit.SECONDS))
+        SwingUtilities.invokeAndWait {
+            assertEquals(listOf(alternative, "g2g4", "d8h4"), frames.map { it.lastMove })
+            assertEquals(solved.copy(moveWasLegal = null, moveWasCorrect = null), round.snapshot())
+            val (previous, next) = controls.components.filterIsInstance<JButton>()
+            assertFalse(next.isEnabled)
+            previous.doClick(0)
+            assertEquals("g2g4", frames.last().lastMove)
+            previous.doClick(0)
+            assertEquals(puzzle.fen, frames.last().fen)
+            next.doClick(0)
+            next.doClick(0)
+            assertTrue(ChessPosition.fromFen(frames.last().fen).isCheckmate())
+            controls.showSolution(puzzle, solved = true, defensiveMove = alternative)
+            assertEquals(solved.currentFen, frames.last().fen)
+            assertEquals(alternative, frames.last().lastMove)
+            assertEquals(solved.copy(moveWasLegal = null, moveWasCorrect = null), round.snapshot())
+            controls.clear()
+        }
+    }
+
+    @Test fun `manual navigation and switching reviews cancel the pending mating reply`() {
+        val puzzle = analysis().puzzles.single()
+        val frames = CopyOnWriteArrayList<ReviewPosition>()
+        val finished = CountDownLatch(1)
+        SwingUtilities.invokeAndWait {
+            val controls = PuzzleReviewControls(blunderDelayMillis = 20) { frames.add(it) }
+            assertTrue(controls.showBlunder(puzzle))
+            val previous = controls.components.filterIsInstance<JButton>().first()
+            previous.doClick(0)
+            assertEquals(puzzle.fen, frames.last().fen)
+
+            assertTrue(controls.showBlunder(puzzle))
+            controls.showSolution(puzzle, solved = true)
+            assertEquals(puzzle.solutionUci, frames.last().lastMove)
+
+            assertTrue(controls.showBlunder(puzzle))
+            controls.clear()
+            javax.swing.Timer(100) { finished.countDown() }.apply { isRepeats = false; start() }
+        }
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("g2g4", null, "g2g4", puzzle.solutionUci, "g2g4"), frames.map { it.lastMove })
     }
 
     @Test fun `database backfills recorded blunders without reanalysis or dropping existing records`() {

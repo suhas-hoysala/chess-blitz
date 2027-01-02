@@ -11,6 +11,26 @@ object DefensePuzzleVerifier {
                 after.play(reply.uci()) && after.isCheckmate()
             }
 
+    /** Replay the actual recorded blunder and one verified mating reply.
+     * Sort by UCI to make the demonstration reproducible when several mates exist.
+     */
+    fun matingLine(fen: String, originalMove: String?): List<String> {
+        if (originalMove.isNullOrBlank()) return emptyList()
+        return try {
+            val board = ChessPosition.fromFen(fen)
+            val blunder = board.legalMoves().firstOrNull { it.uci().equals(originalMove, true) }?.uci()
+                ?: return emptyList()
+            if (!board.play(blunder) || board.isCheckmate() || board.isStalemate()) return emptyList()
+            val reply = board.legalMoves().map { it.uci() }.sorted().firstOrNull { move ->
+                val after = board.copy()
+                after.play(move) && after.isCheckmate()
+            } ?: return emptyList()
+            listOf(blunder, reply)
+        } catch (_: RuntimeException) {
+            emptyList()
+        }
+    }
+
     /** A qualifying game position has a real mating blunder and at least one safe alternative. */
     fun safeMoves(fen: String, originalMove: String?): List<String> {
         if (originalMove.isNullOrBlank()) return emptyList()

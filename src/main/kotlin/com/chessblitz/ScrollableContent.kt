@@ -3,7 +3,6 @@ package com.chessblitz
 import java.awt.Color
 import java.awt.Dimension
 import java.awt.Font
-import java.awt.GridLayout
 import java.awt.Rectangle
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
@@ -60,41 +59,5 @@ internal class WrappedText(text: String = "", bold: Boolean = false) : JTextArea
 
     private fun fontMetricsHeight(): Int = getFontMetrics(font).height
     override fun getMinimumSize() = Dimension(0, preferredSize.height)
-    override fun getMaximumSize() = Dimension(Int.MAX_VALUE, preferredSize.height)
-}
-
-/** Reveal valid defenses after an attempt or a full hint; the caller decides play vs preview. */
-internal class DefenseMoveButtons(private val choose: (String) -> Unit) : JPanel() {
-    private val heading = WrappedText(bold = true)
-    private val grid = JPanel(GridLayout(0, 2, 6, 6)).apply { isOpaque = false; alignmentX = 0f }
-    init {
-        isOpaque = false
-        alignmentX = 0f
-        layout = BoxLayout(this, BoxLayout.Y_AXIS)
-        add(heading)
-        add(grid)
-        clear()
-    }
-
-    fun showMoves(moves: List<String>, preview: Boolean = true) {
-        grid.removeAll()
-        heading.text = if (preview) "${moves.size} safe moves — select to preview"
-            else "${moves.size} safe moves — choose one"
-        moves.forEach { move ->
-            grid.add(ChessButton(move).apply {
-                toolTipText = if (preview) "Preview $move" else "Play $move"
-                addActionListener { choose(move) }
-            })
-        }
-        isVisible = moves.isNotEmpty()
-        revalidate()
-        repaint()
-    }
-
-    fun clear() {
-        grid.removeAll()
-        isVisible = false
-    }
-
     override fun getMaximumSize() = Dimension(Int.MAX_VALUE, preferredSize.height)
 }
