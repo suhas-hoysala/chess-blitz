@@ -102,9 +102,7 @@ public final class PuzzleRoundController {
         boolean matingPuzzle = isMatingPuzzle(puzzle);
         boolean correct = matingPuzzle
                 ? MatePuzzleVerifier.isForcingMove(board, uci, remainingMateMoves)
-                : puzzle.kind().equals("AVOID_MATE")
-                    ? puzzle.acceptedMoves().stream().anyMatch(move -> sameMove(move, uci))
-                    : sameMove(uci, expectedMove(puzzle));
+                : puzzle.acceptedMoves().stream().anyMatch(move -> sameMove(move, uci));
         if (!correct) return snapshot(true, false);
         if (!board.play(uci)) return snapshot(false, null);
         lastPlayedMove = uci.toLowerCase(java.util.Locale.ROOT);

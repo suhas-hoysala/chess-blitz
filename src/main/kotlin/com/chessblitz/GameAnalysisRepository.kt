@@ -33,44 +33,71 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
         backfillDefensePuzzles()
     }
 
+    /** Add completed condition results atomically; never erase another condition's puzzles. */
     @Synchronized
-    fun save(result: GameAnalysisResult) {
-        connection().use { connection ->
-            connection.autoCommit = false
-            try {
-                saveGame(connection, result.game, result.username)
-                deleteForGame(connection, "puzzle_insights", result.game.id)
-                deleteForGame(connection, "generated_puzzles", result.game.id)
-                connection.prepareStatement("DELETE FROM position_analysis WHERE game_id = ?").use { statement ->
-                    statement.setString(1, result.game.id)
-                    statement.executeUpdate()
-                }
-                result.positions.forEach { savePosition(connection, it) }
-                result.puzzles.forEach { savePuzzle(connection, it) }
-                result.positions.forEach { record ->
-                    val kind = record.insightKind
-                    if (kind != null) {
-                        saveInsight(connection, result.game, record, kind.name, insightDescription(kind), puzzleId(result.game.id, record.ply, kind))
-                    } else if (record.evaluationSwingCp >= SIGNIFICANT_SWING_CP) {
-                        saveInsight(
-                            connection,
-                            result.game,
-                            record,
-                            "LARGE_EVALUATION_SWING",
-                            "Candidate move changed the shallow evaluation by ${record.evaluationSwingCp} centipawns; no qualifying puzzle was confirmed.",
-                            null,
-                        )
-                    }
-                }
-                connection.commit()
-            } catch (e: Exception) {
-                connection.rollback()
-                throw e
-            } finally {
-                connection.autoCommit = true
+    fun save(result: GameAnalysisResult): Int = connection().use { connection ->
+        connection.autoCommit = false
+        try {
+            saveGame(connection, result.game, result.username)
+            // Upserting the source row locks it for this transaction, including other importers.
+            val existingKeys = connection.prepareStatement("SELECT tested_conditions FROM source_games WHERE game_id = ? FOR UPDATE").use {
+                it.setString(1, result.game.id)
+                it.executeQuery().use { rows -> check(rows.next()); PuzzleCondition.decode(rows.getString(1)) }
             }
+            val existingPlies = connection.prepareStatement("SELECT ply FROM position_analysis WHERE game_id = ?").use {
+                it.setString(1, result.game.id)
+                it.executeQuery().use { rows -> buildSet { while (rows.next()) add(rows.getInt(1)) } }
+            }
+            val refreshEvaluations = result.testedConditions.any { it in PuzzleCondition.legacy } || result.testedConditions.isEmpty()
+            result.positions.filter { it.ply !in existingPlies || refreshEvaluations }.forEach { savePosition(connection, it) }
+            val puzzleIds = idsForGame(connection, "generated_puzzles", "puzzle_id", result.game.id).toMutableSet()
+            val insightIds = idsForGame(connection, "puzzle_insights", "insight_id", result.game.id).toMutableSet()
+            var added = 0
+            for (puzzle in result.puzzles) {
+                if (puzzleIds.add(puzzle.id)) {
+                    savePuzzle(connection, puzzle)
+                    added++
+                }
+            }
+            val records = result.positions.associateBy(PositionAnalysisRecord::ply)
+            for (puzzle in result.puzzles) {
+                val record = records[puzzle.ply] ?: continue
+                val kind = puzzle.kind
+                val id = puzzleId(result.game.id, record.ply, kind)
+                if (insightIds.add(id)) {
+                    val tactic = PuzzleCondition.forKind(kind) != null
+                    saveInsight(connection, result.game, if (tactic) record.copy(confirmedBestMove = puzzle.solutionUci) else record,
+                        kind.name, if (tactic) puzzle.explanation else insightDescription(kind), puzzle.id)
+                }
+            }
+            for (record in result.positions) {
+                if (record.insightKind == null && record.evaluationSwingCp >= SIGNIFICANT_SWING_CP &&
+                    insightIds.add("${result.game.id}|${record.ply}|LARGE_EVALUATION_SWING")) {
+                    saveInsight(connection, result.game, record, "LARGE_EVALUATION_SWING",
+                        "Candidate move changed the shallow evaluation by ${record.evaluationSwingCp} centipawns; no qualifying puzzle was confirmed.", null)
+                }
+            }
+            val keys = existingKeys + result.testedConditions.map(PuzzleCondition::key)
+            connection.prepareStatement("UPDATE source_games SET tested_conditions = ? WHERE game_id = ?").use {
+                it.setString(1, PuzzleCondition.encode(keys))
+                it.setString(2, result.game.id)
+                it.executeUpdate()
+            }
+            connection.commit()
+            added
+        } catch (e: Exception) {
+            connection.rollback()
+            throw e
+        } finally {
+            connection.autoCommit = true
         }
     }
+
+    private fun idsForGame(connection: Connection, table: String, column: String, gameId: String): Set<String> =
+        connection.prepareStatement("SELECT $column FROM $table WHERE game_id = ?").use {
+            it.setString(1, gameId)
+            it.executeQuery().use { rows -> buildSet { while (rows.next()) add(rows.getString(1)) } }
+        }
 
     @Synchronized
     fun loadInsights(limit: Int = 500): List<StoredGameInsight> =
@@ -159,7 +186,8 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                FROM generated_puzzles p
                JOIN position_analysis a ON a.game_id = p.game_id AND a.ply = p.ply
                WHERE (p.puzzle_kind IN ('MISSED_MATE', 'FOUND_MATE') AND p.mate_in IN (1, 2))
-                  OR (p.puzzle_kind = 'AVOID_MATE' AND p.mate_in IS NULL)"""
+                  OR (p.puzzle_kind IN ('AVOID_MATE', 'AVOID_STALEMATE', 'FORK', 'PIN', 'SKEWER',
+                      'DISCOVERED_ATTACK', 'DISCOVERED_CHECK', 'DOUBLE_CHECK', 'FORCED_DRAW') AND p.mate_in IS NULL)"""
         ).use { statement ->
             statement.executeQuery().use { rows ->
                 var count = 0
@@ -171,6 +199,9 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                         moves == listOf(solution) &&
                             DefensePuzzleVerifier.safeMoves(rows.getString("fen"), rows.getString("played_move"))
                                 .any { it.equals(solution, true) }
+                    } else if (PuzzleCondition.forKind(PuzzleKind.valueOf(rows.getString("puzzle_kind"))) != null) {
+                        moves == listOf(solution) && TacticalPuzzleVerifier.goodMoves(rows.getString("fen"),
+                            PuzzleKind.valueOf(rows.getString("puzzle_kind")), rows.getString("played_move")).any { it.equals(solution, true) }
                     } else {
                         moves.first().equals(solution, true) &&
                             MatePuzzleVerifier.verifies(rows.getString("fen"), moves, rows.getInt("mate_in"))
@@ -183,10 +214,38 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
     }
 
     @Synchronized
-    fun loadAnalyzedGameIds(): Set<String> = connection().use { connection ->
+    fun testedConditions(gameId: String): Set<PuzzleCondition> = connection().use { connection ->
+        connection.prepareStatement("SELECT tested_conditions FROM source_games WHERE game_id = ?").use {
+            it.setString(1, gameId)
+            it.executeQuery().use { rows -> if (rows.next()) PuzzleCondition.completed(rows.getString(1)) else emptySet() }
+        }
+    }
+
+    @Synchronized
+    fun loadAnalyzedGameIds(required: Set<PuzzleCondition> = PuzzleCondition.all): Set<String> = connection().use { connection ->
         connection.createStatement().use { statement ->
-            statement.executeQuery("SELECT game_id FROM source_games WHERE pgn IS NOT NULL").use { rows ->
-                buildSet { while (rows.next()) add(rows.getString(1)) }
+            statement.executeQuery("SELECT game_id, tested_conditions FROM source_games WHERE pgn IS NOT NULL").use { rows ->
+                buildSet {
+                    while (rows.next()) if (PuzzleCondition.completed(rows.getString(2)).containsAll(required)) add(rows.getString(1))
+                }
+            }
+        }
+    }
+
+    /** Load stored PGNs that still need work, even if absent from the local JSON cache. */
+    @Synchronized
+    fun loadPendingGames(required: Set<PuzzleCondition> = PuzzleCondition.all): List<ChessGame> = connection().use { connection ->
+        if (required.isEmpty()) return@use emptyList()
+        val conditions = required.sortedBy { it.name }
+        val predicate = conditions.joinToString(" OR ") { "tested_conditions NOT LIKE ? ESCAPE '!'" }
+        connection.prepareStatement("SELECT * FROM source_games WHERE pgn IS NOT NULL AND ($predicate)").use { query ->
+            conditions.forEachIndexed { index, condition -> query.setString(index + 1, "%|${condition.key.replace("_", "!_")}|%") }
+            query.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add(ChessGame(rows.getString("game_id"), rows.getString("game_url"),
+                        rows.getString("pgn"), rows.getLong("played_at"), rows.getString("white"), rows.getString("black"),
+                        rows.getString("white_result"), rows.getString("black_result"), rows.getString("time_class")))
+                }
             }
         }
     }
@@ -266,7 +325,8 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                         white_result VARCHAR(128) NOT NULL,
                         black_result VARCHAR(128) NOT NULL,
                         time_class VARCHAR(64) NOT NULL,
-                        analyzed_at BIGINT NOT NULL
+                        analyzed_at BIGINT NOT NULL,
+                        tested_conditions VARCHAR(4096) DEFAULT '' NOT NULL
                     )
                     """.trimIndent().let(::portableSql),
                 )
@@ -345,6 +405,7 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                     """.trimIndent().let(::portableSql),
                 )
                 statement.execute(portableSql("ALTER TABLE source_games ADD COLUMN IF NOT EXISTS pgn CLOB"))
+                statement.execute("ALTER TABLE source_games ADD COLUMN IF NOT EXISTS tested_conditions VARCHAR(4096) DEFAULT '' NOT NULL")
                 statement.execute(portableSql("ALTER TABLE generated_puzzles ADD COLUMN IF NOT EXISTS solution_line CLOB DEFAULT '' NOT NULL"))
                 statement.execute("ALTER TABLE generated_puzzles ADD COLUMN IF NOT EXISTS mate_in INT")
                 statement.execute("ALTER TABLE position_analysis ADD COLUMN IF NOT EXISTS candidate_selection_weight DOUBLE PRECISION DEFAULT 1.0 NOT NULL")
@@ -365,6 +426,7 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                     } else {
                         statement.executeUpdate("DELETE FROM puzzle_insights")
                         statement.executeUpdate("DELETE FROM generated_puzzles")
+                        statement.executeUpdate("UPDATE source_games SET tested_conditions = ''")
                     }
                     connection.prepareStatement(
                         if (postgres == null) "MERGE INTO app_metadata (metadata_key, metadata_value) KEY(metadata_key) VALUES (?, ?)"
@@ -375,7 +437,44 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
                         merge.executeUpdate()
                     }
                 }
+                migrateConditionTracking(connection, rulesVersion == PUZZLE_RULES_VERSION)
             }
+        }
+    }
+
+    /** Only mark legacy mate conditions when every ply of a v3 game was previously analysed. */
+    private fun migrateConditionTracking(connection: Connection, legacyCatalogValid: Boolean) {
+        val exists = connection.createStatement().use {
+            it.executeQuery("SELECT 1 FROM app_metadata WHERE metadata_key = 'condition_tracking_v1'").use { rows -> rows.next() }
+        }
+        if (exists) return
+        if (legacyCatalogValid) {
+            connection.createStatement().use { query ->
+                query.executeQuery("SELECT game_id, pgn FROM source_games WHERE pgn IS NOT NULL AND tested_conditions = ''").use { games ->
+                    while (games.next()) {
+                        val id = games.getString(1)
+                        val positions = try { PgnPositions.positions(games.getString(2), strict = true) } catch (_: RuntimeException) { continue }
+                        if (positions.isEmpty()) continue
+                        val recorded = connection.prepareStatement("SELECT ply, fen, played_move FROM position_analysis WHERE game_id = ?").use {
+                            it.setString(1, id)
+                            it.executeQuery().use { rows ->
+                                buildMap { while (rows.next()) put(rows.getInt(1), rows.getString(2) to rows.getString(3)) }
+                            }
+                        }
+                        if (recorded.size != positions.size || positions.any { recorded[it.ply] != (it.fen to it.moveUci) }) continue
+                        connection.prepareStatement("UPDATE source_games SET tested_conditions = ? WHERE game_id = ? AND tested_conditions = ''").use {
+                            it.setString(1, PuzzleCondition.encode(PuzzleCondition.legacy.mapTo(mutableSetOf(), PuzzleCondition::key)))
+                            it.setString(2, id)
+                            it.executeUpdate()
+                        }
+                    }
+                }
+            }
+        }
+        connection.createStatement().use {
+            it.executeUpdate(if (postgres == null)
+                "MERGE INTO app_metadata (metadata_key, metadata_value) KEY(metadata_key) VALUES ('condition_tracking_v1', '1')"
+            else "INSERT INTO app_metadata (metadata_key, metadata_value) VALUES ('condition_tracking_v1', '1') ON CONFLICT DO NOTHING")
         }
     }
 
@@ -490,13 +589,25 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
     private fun savePosition(connection: Connection, record: PositionAnalysisRecord) {
         connection.prepareStatement(
             """
-            INSERT INTO position_analysis
+            ${if (postgres == null) "MERGE INTO" else "INSERT INTO"} position_analysis
             (game_id, ply, fen, played_move, move_signal_weight, candidate_selection_weight, shallow_best_move,
              shallow_principal_variation,
              evaluation_before_cp, evaluation_before_mate, evaluation_after_cp, evaluation_after_mate,
              evaluation_swing_cp, verified_depth, confirmed_best_move, confirmed_principal_variation,
              confirmed_cp, confirmed_mate, insight_kind)
+            ${if (postgres == null) "KEY(game_id, ply)" else ""}
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ${if (postgres == null) "" else """
+                ON CONFLICT (game_id, ply) DO UPDATE SET
+                fen=EXCLUDED.fen, played_move=EXCLUDED.played_move,
+                move_signal_weight=EXCLUDED.move_signal_weight, candidate_selection_weight=EXCLUDED.candidate_selection_weight,
+                shallow_best_move=EXCLUDED.shallow_best_move, shallow_principal_variation=EXCLUDED.shallow_principal_variation,
+                evaluation_before_cp=EXCLUDED.evaluation_before_cp, evaluation_before_mate=EXCLUDED.evaluation_before_mate,
+                evaluation_after_cp=EXCLUDED.evaluation_after_cp, evaluation_after_mate=EXCLUDED.evaluation_after_mate,
+                evaluation_swing_cp=EXCLUDED.evaluation_swing_cp, verified_depth=EXCLUDED.verified_depth,
+                confirmed_best_move=EXCLUDED.confirmed_best_move, confirmed_principal_variation=EXCLUDED.confirmed_principal_variation,
+                confirmed_cp=EXCLUDED.confirmed_cp, confirmed_mate=EXCLUDED.confirmed_mate, insight_kind=EXCLUDED.insight_kind
+            """.trimIndent()}
             """.trimIndent(),
         ).use { statement ->
             statement.setString(1, record.gameId)
@@ -584,17 +695,10 @@ class GameAnalysisRepository(dataDirectory: Path, private val postgres: Postgres
         PuzzleKind.FOUND_MATE -> "The original player completed a verified forced mate."
         PuzzleKind.AVOID_MATE -> "The played move allowed an immediate checkmate reply."
         PuzzleKind.AVOID_STALEMATE -> "The played move caused stalemate."
+        else -> TacticalPuzzleVerifier.goal(kind)
     }
 
     private fun puzzleId(gameId: String, ply: Int, kind: PuzzleKind): String = "$gameId|$ply|${kind.name}"
-
-    private fun deleteForGame(connection: Connection, table: String, gameId: String) {
-        require(table in setOf("puzzle_insights", "generated_puzzles"))
-        connection.prepareStatement("DELETE FROM $table WHERE game_id = ?").use { statement ->
-            statement.setString(1, gameId)
-            statement.executeUpdate()
-        }
-    }
 
     private fun portableSql(sql: String): String = if (postgres == null) sql else sql.replace("CLOB", "TEXT")
 

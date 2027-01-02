@@ -93,6 +93,7 @@ private class ChessBlitzWindow(
     private var stockfishReady = false
     private var importWorkerRunning = false
     private var analysisWorkerRunning = false
+    private val nextGameAnalysisAttemptAt = mutableMapOf<String, Long>()
     private val nextImportAttemptAt = mutableMapOf<String, Long>()
     private var nextAnalysisAt = 0L
     private var importSampleNumber = 0L
@@ -193,19 +194,22 @@ private class ChessBlitzWindow(
         storageLoading = true
         val existingRepo = analysisRepository
         val tags = state.preferredUsernames
-        object : SwingWorker<Pair<GameAnalysisRepository, Pair<List<Puzzle>, Set<String>>>, Unit>() {
-            override fun doInBackground(): Pair<GameAnalysisRepository, Pair<List<Puzzle>, Set<String>>> {
+        object : SwingWorker<Pair<GameAnalysisRepository, Triple<List<Puzzle>, Set<String>, List<ChessGame>>>, Unit>() {
+            override fun doInBackground(): Pair<GameAnalysisRepository, Triple<List<Puzzle>, Set<String>, List<ChessGame>>> {
                 val repo = existingRepo ?: GameAnalysisRepository(config.dataDirectory, config.postgres)
-                return repo to (repo.loadPuzzles(preferredUsernames = tags).filter(Puzzle::isVerifiedPuzzle) to repo.loadAnalyzedGameIds())
+                return repo to Triple(repo.loadPuzzles(preferredUsernames = tags).filter(Puzzle::isVerifiedPuzzle),
+                    repo.loadAnalyzedGameIds(PuzzleCondition.all), repo.loadPendingGames())
             }
             override fun done() {
                 storageLoading = false
                 try {
                     val (repo, catalog) = get()
                     analysisRepository = repo
-                    val (puzzles, analyzed) = catalog
-                    this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(puzzles = (puzzles + this@ChessBlitzWindow.state.puzzles).distinctBy(Puzzle::id),
-                        analyzedGameIds = if (config.postgres != null && existingRepo == null) analyzed else this@ChessBlitzWindow.state.analyzedGameIds + analyzed)
+                    val (puzzles, analyzed, pendingGames) = catalog
+                    this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(
+                        puzzles = (puzzles + this@ChessBlitzWindow.state.puzzles).distinctBy(Puzzle::id),
+                        games = (this@ChessBlitzWindow.state.games + pendingGames).distinctBy(ChessGame::id),
+                        analyzedGameIds = analyzed)
                     persist()
                     refreshReadiness()
                     logProgress("Loaded ${puzzles.size} verified puzzles from ${if (config.postgres == null) "local H2" else "PostgreSQL"}.")
@@ -635,7 +639,7 @@ private class ChessBlitzWindow(
         }
         val sources = (state.preferredUsernames + config.defaultSources).distinct()
         val pending = state.games.filterNot { it.id in state.analyzedGameIds }
-            .mapNotNull { game -> PuzzleSources.playerFor(game, sources)?.let { game to it } }
+            .map { game -> game to (PuzzleSources.playerFor(game, sources) ?: game.white) }
         val due = sources.filter { now >= (nextImportAttemptAt[it] ?: 0L) }
             .firstOrNull { source ->
                 val last = state.sourceImportTimes[source] ?: 0L
@@ -651,7 +655,7 @@ private class ChessBlitzWindow(
         }
         if (!stockfishReady || importWorkerRunning || analysisWorkerRunning ||
             (PuzzleReadiness.isReady(state.puzzles) && now < nextAnalysisAt)) return
-        val (game, username) = pending.sortedBy { it.first.id }.shuffled(java.util.Random(config.samplingSeed xor state.analyzedGameIds.size.toLong()))
+        val (game, username) = pending.filter { (game, _) -> now >= (nextGameAnalysisAttemptAt[game.id] ?: 0L) }.sortedBy { it.first.id }.shuffled(java.util.Random(config.samplingSeed xor state.analyzedGameIds.size.toLong()))
             .sortedBy { (_, user) -> if (state.preferredUsernames.any { it.equals(user, true) }) 0 else 1 }
             .firstOrNull() ?: return
         runBackgroundAnalysis(game, username)
@@ -738,11 +742,13 @@ private class ChessBlitzWindow(
                     onProgress = ::publish,
                     includeFoundMates = true,
                 )
-                val analysis = analyzer.analyzeBothPlayers(game, username)
                 val repository = analysisRepository
                     ?: throw IllegalStateException("Analysis database unavailable")
-                repository.save(analysis)
-                return analysis
+                val missing = PuzzleCondition.all - repository.testedConditions(game.id)
+                publish("Checking untested conditions: ${missing.joinToString { it.name }}")
+                val analysis = analyzer.analyzeBothPlayers(game, username, missing)
+                if (analysis.positions.isNotEmpty()) repository.save(analysis)
+                return analysis.copy(testedConditions = repository.testedConditions(game.id))
             }
 
             override fun process(chunks: MutableList<String>) {
@@ -753,12 +759,15 @@ private class ChessBlitzWindow(
                 analysisWorkerRunning = false
                 try {
                     val analysis = get()
+                    if (analysis.testedConditions.containsAll(PuzzleCondition.all)) nextGameAnalysisAttemptAt.remove(game.id)
+                    else nextGameAnalysisAttemptAt[game.id] = System.currentTimeMillis() + ANALYSIS_RETRY_MILLIS
                     val previousState = this@ChessBlitzWindow.state
                     this@ChessBlitzWindow.state = this@ChessBlitzWindow.state.copy(
-                        puzzles = (analysis.puzzles.filter(Puzzle::isVerifiedPuzzle) + previousState.puzzles.filterNot { it.gameId == game.id })
+                        puzzles = (analysis.puzzles.filter(Puzzle::isVerifiedPuzzle) + previousState.puzzles)
                             .filter(Puzzle::isVerifiedPuzzle)
                             .distinctBy(Puzzle::id),
-                        analyzedGameIds = this@ChessBlitzWindow.state.analyzedGameIds + game.id,
+                        analyzedGameIds = if (analysis.testedConditions.containsAll(PuzzleCondition.all))
+                            this@ChessBlitzWindow.state.analyzedGameIds + game.id else this@ChessBlitzWindow.state.analyzedGameIds,
                     )
                     if (!persist()) {
                         this@ChessBlitzWindow.state = previousState
@@ -777,6 +786,7 @@ private class ChessBlitzWindow(
                     }
                 } catch (e: Exception) {
                     nextAnalysisAt = System.currentTimeMillis() + ANALYSIS_RETRY_MILLIS
+                    nextGameAnalysisAttemptAt[game.id] = nextAnalysisAt
                     val message = "Background analysis failed; will retry. Check the engine and database configuration."
                     statusLabel.text = message
                     logProgress(message)
@@ -841,7 +851,8 @@ private class ChessBlitzWindow(
         } else if (puzzle.kind == PuzzleKind.AVOID_MATE) {
             "You're playing as $playerSide. Find any move that prevents the opponent from delivering checkmate on their next turn."
         } else {
-            "You're playing as $playerSide. Find the move that meets the puzzle's goal."
+            "You're playing as $playerSide. " + if (PuzzleCondition.forKind(puzzle.kind) != null)
+                TacticalPuzzleVerifier.goal(puzzle.kind) else "Find the move that meets the puzzle's goal."
         })
         val game = state.games.firstOrNull { it.id == puzzle.gameId }
         val white = puzzle.whitePlayer ?: game?.white
@@ -1056,6 +1067,7 @@ private class ChessBlitzWindow(
             if (puzzle.kind == PuzzleKind.AVOID_MATE) {
                 append("Show the forced checkmate to review the original blunder and the opponent's mating reply.")
             } else {
+                if (PuzzleCondition.forKind(puzzle.kind) != null) appendLine(puzzle.explanation)
                 append(if (playedLine.isEmpty()) "Solution: ${puzzle.solutionLine.joinToString(" ")}"
                     else "Your solution: ${playedLine.joinToString(" ")}")
             }

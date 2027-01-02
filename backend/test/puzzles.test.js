@@ -58,6 +58,14 @@ test('catalog returns preferred game and compatible JSON', {
       (puzzle_id,game_id,ply,fen,solution_uci,solution_line,mate_in,puzzle_kind,played_at,result,opponent,game_url,explanation)
       VALUES (${id + '|8|AVOID_MATE'},${id},8,${defenseFen},'e2e4','e2e4',NULL,'AVOID_MATE',1700000000,'Lost','opponent',
         'https://www.chess.com/game/test','Prevent immediate mate')`;
+    const forkFen = '8/2r3k1/8/8/3N4/8/8/K7 w - - 0 1';
+    await sql`INSERT INTO chessblitz.position_analysis
+      (game_id,ply,fen,played_move,move_signal_weight,candidate_selection_weight,shallow_best_move,shallow_principal_variation,evaluation_swing_cp)
+      VALUES (${id},9,${forkFen},'d4e6',0,0,'d4e6','',0)`;
+    await sql`INSERT INTO chessblitz.generated_puzzles
+      (puzzle_id,game_id,ply,fen,solution_uci,solution_line,mate_in,puzzle_kind,played_at,result,opponent,game_url,explanation)
+      VALUES (${id + '|9|FORK'},${id},9,${forkFen},'d4e6','d4e6',NULL,'FORK',1700000000,'Won','opponent',
+        'https://www.chess.com/game/test','Create a fork')`;
     const response = await request('GET', { usernames: user, limit: '1' });
     assert.equal(response.status, 200);
     assert.equal(response.body.puzzles[0].whitePlayer, user);
@@ -75,6 +83,11 @@ test('catalog returns preferred game and compatible JSON', {
     assert.equal(defense.body.puzzles[0].originalMove, 'g2g4');
     assert.equal(defense.body.puzzles[0].mateIn, null);
     assert.deepEqual(defense.body.puzzles[0].solutionLine, ['e2e4']);
+    const fork = await request('GET', { usernames: user, limit: '1', cursor: defense.body.nextCursor });
+    assert.equal(fork.status, 200);
+    assert.equal(fork.body.puzzles[0].kind, 'FORK');
+    assert.equal(fork.body.puzzles[0].mateIn, null);
+    assert.deepEqual(fork.body.puzzles[0].solutionLine, ['d4e6']);
     assert.equal((await request('GET', { limit: '1' })).status, 200);
   } finally {
     await sql`DELETE FROM chessblitz.source_games WHERE game_id = ${id}`;

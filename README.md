@@ -93,7 +93,36 @@ At startup the app checks `STOCKFISH_PATH` and PATH. If missing, it downloads th
 
 The app accepts board-verified mate-in-one/two and defensive positions. Existing H2/PostgreSQL catalogs are additively backfilled from recorded positions where the played move allowed mate in one, without deleting previous puzzles or re-downloading games. Run the updated app or database builder on the trusted database, and redeploy the Vercel endpoint to expose defensive puzzles to online clients.
 
-In Settings, uncheck Mate in one, Mate in two, Found mates, Missed mates, or Prevent mate to exclude them from future rounds (filters combine). A filtered round can start with one or more matching puzzles; the unfiltered catalog retains the ten-puzzle readiness threshold.
+In Settings, uncheck Mate in one, Mate in two, Found mates, Missed mates, Prevent mate, or any of the tactical/drawing categories to exclude them from future rounds (filters combine). A filtered round can start with one or more matching puzzles; the unfiltered catalog retains the ten-puzzle readiness threshold.
+
+### Tactical and drawing conditions
+
+In addition to the verified mate puzzles, the analyzer checks both sides of every game for the following single-move objectives. It enumerates legal moves from each recorded position; every move that satisfies the stated objective is accepted during play, not just the stored example. Positions with only one legal move or where every legal move meets the objective are omitted.
+
+| Condition | Objective |
+| --- | --- |
+| Fork | Move a piece to newly attack at least two enemy minor pieces or more valuable pieces (including the king). |
+| Pin | Create a new absolute or relative pin, with the king or more valuable piece behind the pinned piece. |
+| Skewer | Create a new alignment attacking a higher-value piece in front of another minor piece or greater. |
+| Discovered attack | Move a friendly blocker to expose an attack from a stationary slider against an enemy minor piece or greater. |
+| Discovered check | Uncover a check from a stationary slider. |
+| Double check | Give check with two pieces at once. |
+| Force a draw | Immediately end the game by stalemate or a conservatively verified dead-material position (bare kings, a lone minor, or bishops all on one square colour). |
+| Avoid stalemate | The original move caused stalemate; find a mate in one instead. |
+
+These are **motif objectives**, not claims that every accepted move wins material or is Stockfish's top move. Material motifs reject an attacker that the opponent can immediately capture. The drawing objective does not infer perpetual check, threefold repetition, or long forced draws from a FEN, which does not contain the complete history.
+
+### Incremental condition tracking
+
+The database schema (both H2 and PostgreSQL) automatically adds `source_games.tested_conditions`. It stores delimited, versioned identifiers such as `|FORK:1|MATE:1|PREVENT_MATE:1|`. A condition is recorded only after the complete game has been checked on both sides and the results have committed, including conditions that produced zero puzzles. Existing v3 analysis with a complete matching PGN/position history is credited for the two previous mate checks; incomplete or unparseable history remains pending. This migration does not remove previously saved puzzles in a current v3 catalog.
+
+Both the desktop importer and `buildPuzzleDatabase` select only missing condition keys. Already stored PGNs are used directly even if not present in the local JSON cache. Geometry/draw checks do not invoke Stockfish; the headless builder only provisions it when a pending mate check needs it. Position evaluations and other conditions' existing puzzles/insights are preserved; saving a result also atomically unions its completion keys. Future conditions can use a new key/version without invalidating the entire catalog.
+
+Run the updated app or `./gradlew buildPuzzleDatabase` to migrate and fill in the new conditions (the default unlimited run revisits all stored pending games before fetching archives; an explicit target still stops at that total). For online deployment, run the updated importer against the intended PostgreSQL database and redeploy the Vercel API so it serves the new puzzle kinds. You can inspect status in PostgreSQL with:
+
+```sql
+SELECT game_id, tested_conditions FROM chessblitz.source_games;
+```
 
 Set a signed 64-bit **Round seed** in Settings, or use Randomise to choose another. The same seed, catalog, tags, filters and round size reproduce the same order; the default is `GAME_SAMPLE_SEED`. Active rounds retain their current queue when preferences change. Archive and game analysis ordering also use seeded shuffling without limiting the catalog. The default round contains at most `PUZZLE_TARGET_COUNT` puzzles; this only controls the round, never the database size. After the clock runs out you can continue attempting or choose Hint. Incorrect legal moves reset the board. Mate-in-one and mate-in-two puzzles accept any legal move that forces mate within the remaining number of moves, not only the stored solution line. If you choose a different valid move, the app plays a legal defense and updates the hint for the resulting branch. After solving, the actual played line is shown with its last move highlighted (including the actual chosen defensive move). Use **← Previous move** and **Next move →** to replay every ply of the solution, including the opponent’s moves. After giving up, the same controls reveal the solution from its starting position. Review is read-only and does not advance the round; use Next puzzle or Finish round when ready.
 

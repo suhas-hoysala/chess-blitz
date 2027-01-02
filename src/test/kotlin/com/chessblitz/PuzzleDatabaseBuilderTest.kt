@@ -31,7 +31,8 @@ class PuzzleDatabaseBuilderTest {
         val builder = PuzzleDatabaseBuilder(
             repo,
             fetchGames = { _, _ -> error("Already have enough cached games") },
-            analyzeGame = ::analyze,
+            analyzeGame = { game, player, missing -> analyze(game, player, missing) },
+            requiredConditions = PuzzleCondition.legacy,
         )
         val first = builder.build(PuzzleBuildOptions(1), listOf("alice"), listOf(game), 42)
         assertTrue(first.complete)
@@ -49,10 +50,11 @@ class PuzzleDatabaseBuilderTest {
         val secondBuilder = PuzzleDatabaseBuilder(
             repo,
             fetchGames = { source, seed -> calls.add(source to seed); sequenceOf(listOf(game, next, next)) },
-            analyzeGame = { sourceGame, user ->
+            analyzeGame = { sourceGame, user, missing ->
                 assertEquals(next.id, sourceGame.id)
-                analyze(sourceGame, user)
+                analyze(sourceGame, user, missing)
             },
+            requiredConditions = PuzzleCondition.legacy,
         )
         val second = secondBuilder.build(PuzzleBuildOptions(3), listOf("alice"), listOf(game), 42)
         assertTrue(second.complete)
@@ -71,7 +73,8 @@ class PuzzleDatabaseBuilderTest {
                 calls.add(user to seed)
                 if (user == "unavailable") error("archive unavailable") else sequenceOf(listOf(game))
             },
-            analyzeGame = ::analyze,
+            analyzeGame = { game, player, missing -> analyze(game, player, missing) },
+            requiredConditions = PuzzleCondition.legacy,
         )
         val result = builder.build(PuzzleBuildOptions(3, samples = 2), listOf("unavailable", "alice"), emptyList(), 7)
         assertFalse(result.complete)
@@ -90,7 +93,8 @@ class PuzzleDatabaseBuilderTest {
                 if (user == "alice") sequenceOf(games.take(12), games.drop(12).take(5))
                 else sequenceOf(games.drop(17), games.take(2))
             },
-            analyzeGame = ::analyze,
+            analyzeGame = { game, player, missing -> analyze(game, player, missing) },
+            requiredConditions = PuzzleCondition.legacy,
         ).build(PuzzleBuildOptions(), listOf("alice", "bob"), emptyList(), 42)
         assertTrue(result.complete)
         assertEquals(48, result.verified)
@@ -129,13 +133,13 @@ class PuzzleDatabaseBuilderTest {
         1700000000, "alice", "bob", "win", "checkmated", "blitz",
     )
 
-    private fun analyze(game: ChessGame, username: String): GameAnalysisResult {
+    private fun analyze(game: ChessGame, username: String, conditions: Set<PuzzleCondition> = PuzzleCondition.legacy): GameAnalysisResult {
         val targetFen = PgnPositions.positions(game.pgn).last().fen
         val engine = object : AnalysisEngine {
             override fun analyze(fen: String, depth: Int): EngineResult =
                 if (fen == targetFen) EngineResult("h5f7", mateIn = 1, principalVariation = listOf("h5f7"))
                 else EngineResult("e2e4", centipawns = 0)
         }
-        return PuzzleAnalyzer(engine, includeFoundMates = true).analyzeBothPlayers(game, username)
+        return PuzzleAnalyzer(engine, includeFoundMates = true).analyzeBothPlayers(game, username, conditions)
     }
 }

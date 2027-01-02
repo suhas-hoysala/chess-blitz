@@ -14,20 +14,66 @@ class PuzzleAnalyzer(
     fun analyzeGame(game: ChessGame, username: String): List<Puzzle> =
         analyzeGameDetailed(game, username).puzzles
 
-    /** Scan both sides before saving, so a game is never recorded as only half analyzed. */
-    fun analyzeBothPlayers(game: ChessGame, username: String = game.white): GameAnalysisResult {
+    /** Scan each requested condition on both sides before reporting it completed. */
+    fun analyzeBothPlayers(
+        game: ChessGame, username: String = game.white, conditions: Set<PuzzleCondition> = PuzzleCondition.all,
+    ): GameAnalysisResult {
         require(game.white.equals(username, true) || game.black.equals(username, true))
-        val first = analyzeGameDetailed(game, username)
-        val opponent = if (game.white.equals(username, true)) game.black else game.white
-        if (opponent.equals(username, true)) return first
-        val second = analyzeGameDetailed(game, opponent)
-        return first.copy(
-            positions = first.positions + second.positions,
-            puzzles = first.puzzles + second.puzzles,
-        )
+        val allPositions = PgnPositions.positions(game.pgn, strict = true)
+        if (allPositions.isEmpty() || conditions.isEmpty()) return GameAnalysisResult(game, username, emptyList(), emptyList())
+        val legacy = conditions.intersect(PuzzleCondition.legacy)
+        val records = linkedMapOf<Int, PositionAnalysisRecord>()
+        val puzzles = mutableListOf<Puzzle>()
+        val tested = mutableSetOf<PuzzleCondition>()
+        if (legacy.isNotEmpty()) {
+            val first = analyzeGameDetailed(game, username, legacy)
+            val opponent = if (game.white.equals(username, true)) game.black else game.white
+            val second = if (opponent.equals(username, true)) null else analyzeGameDetailed(game, opponent, legacy)
+            (first.positions + second?.positions.orEmpty()).forEach { records[it.ply] = it }
+            puzzles += first.puzzles + second?.puzzles.orEmpty()
+            if (records.keys == allPositions.mapTo(mutableSetOf(), GamePosition::ply)) {
+                tested += legacy.filter { it != PuzzleCondition.MATE || includeFoundMates }
+            }
+        }
+        val tactical = conditions.intersect(PuzzleCondition.tactical).mapNotNullTo(mutableSetOf()) { it.kind }
+        if (tactical.isNotEmpty()) {
+            allPositions.forEach { position ->
+                val found = TacticalPuzzleVerifier.scan(position.fen, tactical, position.moveUci)
+                val white = position.sideToMove == "white"
+                val mover = if (white) game.white else game.black
+                for ((kind, moves) in found) {
+                    val solution = moves.firstOrNull { it.equals(position.moveUci, true) } ?: moves.first()
+                    puzzles += Puzzle(
+                        id = "${game.id}|${position.ply}|${kind.name}", gameId = game.id,
+                        fen = position.fen, solutionUci = solution, kind = kind, ply = position.ply,
+                        playedAt = game.endTime, result = resultFor(game, mover),
+                        opponent = if (white) game.black else game.white, gameUrl = game.url,
+                        explanation = TacticalPuzzleVerifier.goal(kind), whitePlayer = game.white,
+                        blackPlayer = game.black, timeClass = game.timeClass, originalMove = position.moveUci,
+                    )
+                    // Existing engine evaluations are kept when adding geometry-only puzzles.
+                    records.putIfAbsent(position.ply, PositionAnalysisRecord(
+                        game.id, position.ply, position.fen, position.moveUci, 0.0, 0.0,
+                        position.moveUci, emptyList(), null, null, null, null, 0,
+                    ))
+                }
+            }
+            // Store a position row for every checked ply, including those with no matching puzzle.
+            allPositions.forEach { position ->
+                records.putIfAbsent(position.ply, PositionAnalysisRecord(
+                    game.id, position.ply, position.fen, position.moveUci, 0.0, 0.0,
+                    position.moveUci, emptyList(), null, null, null, null, 0,
+                ))
+            }
+            tested += conditions.intersect(PuzzleCondition.tactical)
+            onProgress("Checked ${tactical.size} tactical/draw conditions over ${allPositions.size} plies.")
+        }
+        return GameAnalysisResult(game, username, records.values.sortedBy { it.ply }, puzzles.distinctBy(Puzzle::id), tested)
     }
 
-    fun analyzeGameDetailed(game: ChessGame, username: String): GameAnalysisResult {
+    fun analyzeGameDetailed(
+        game: ChessGame, username: String, conditions: Set<PuzzleCondition> = PuzzleCondition.legacy,
+    ): GameAnalysisResult {
         val positions = PgnPositions.positions(game.pgn)
         val userIsWhite = game.white.equals(username, ignoreCase = true)
         val userIsBlack = game.black.equals(username, ignoreCase = true)
@@ -83,9 +129,9 @@ class PuzzleAnalyzer(
 
             // Stockfish identifies possible blunders; acceptance is determined by exhaustive
             // legal-move checking, not by the engine's preferred defensive move.
-            if (afterPlayed?.mateIn == 1) defenseCandidates += position to before.bestMove
+            if (PuzzleCondition.PREVENT_MATE in conditions && afterPlayed?.mateIn == 1) defenseCandidates += position to before.bestMove
             val expectedMateIn = before.mateIn?.takeIf {
-                it in 1..2 && (includeFoundMates || !sameMove(before.bestMove, position.moveUci))
+                PuzzleCondition.MATE in conditions && it in 1..2 && (includeFoundMates || !sameMove(before.bestMove, position.moveUci))
             }
             val possibleMissedMate = expectedMateIn != null
             if (possibleMissedMate) {

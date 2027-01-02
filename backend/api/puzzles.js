@@ -53,7 +53,8 @@ export default async function handler(req, res) {
       JOIN chessblitz.source_games g ON p.game_id = g.game_id
       JOIN chessblitz.position_analysis a ON a.game_id = p.game_id AND a.ply = p.ply
       WHERE (p.puzzle_kind IN ('MISSED_MATE', 'FOUND_MATE') AND p.mate_in IN (1, 2))
-         OR (p.puzzle_kind = 'AVOID_MATE' AND p.mate_in IS NULL)
+         OR (p.puzzle_kind IN ('AVOID_MATE', 'AVOID_STALEMATE', 'FORK', 'PIN', 'SKEWER',
+           'DISCOVERED_ATTACK', 'DISCOVERED_CHECK', 'DOUBLE_CHECK', 'FORCED_DRAW') AND p.mate_in IS NULL)
       )
       SELECT * FROM catalog
       WHERE ${cursor == null} OR priority > ${cursor?.priority ?? 0}

@@ -38,6 +38,8 @@ object PuzzleSources {
             PuzzleKind.MISSED_MATE -> "missed the forced mate"
             PuzzleKind.AVOID_MATE -> "played a move allowing immediate checkmate"
             PuzzleKind.AVOID_STALEMATE -> "played a move causing stalemate"
+            else -> if (puzzle.originalMove != null && puzzle.goodMoves.any { it.equals(puzzle.originalMove, true) })
+                "found the ${puzzle.kind.label.lowercase()} tactic" else "missed the ${puzzle.kind.label.lowercase()} tactic"
         }
         val otherRole = if (puzzle.kind == PuzzleKind.AVOID_MATE) "attacking" else "defending"
         val defended = if (tags.none { it.equals(mover, true) }) "${tags.joinToString(", ")} was on the $otherRole side. " else ""
